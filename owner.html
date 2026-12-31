@@ -452,7 +452,7 @@
                 <tr>
                     <th class="p-5">Tenant</th>
                     <th class="p-5">Property Address</th>
-                    <th class="p-5">Signed On</th>
+                    <th class="p-5">Status</th>
                     <th class="p-5 text-right">Action</th>
                 </tr>
             </thead>
@@ -1756,7 +1756,9 @@ function renderAll() {
             }
         }
     }
-
+    
+if (activeTab === 'leases') renderLeases();
+    
     updateBadge('screening', state.notifications.screening);
     updateBadge('maintenance', state.notifications.maintenance);
     updateBadge('messages', state.notifications.messages);
@@ -2087,7 +2089,7 @@ function getInitials(name) {
     // THE FIX: We explicitly tell Supabase this is a PDF. 
     // Without this, Chrome will always show the "Open" button.
     const { error: uploadError } = await supabaseClient.storage.from(bucket).upload(fileName, file, {
-        contentType: 'application/pdf',
+         contentType: file.type || 'application/pdf',
         upsert: false
     });
 
@@ -2856,18 +2858,24 @@ async function act_saveListing(e) {
     
     const leaseArea = document.getElementById('vt-lease-area');
     if (t.lease_url) {
+        const isDigitallySigned = Boolean(t.lease_signed_at && t.owner_signed_at);
         leaseArea.innerHTML = `
-            <button onclick="openLeaseViewer('${t.lease_url}', '${t.id}', '${t.name}', '${t.lease_signed_at}', '${t.owner_signed_at}')" 
-            class="w-full bg-indigo-50 text-indigo-700 py-3 rounded-xl font-bold border border-indigo-100 hover:bg-indigo-100 transition mb-2">
-                <i class="fas fa-file-contract mr-2"></i> View Signed Lease
-            </button>`;
+            <div class="flex gap-2 mb-2">
+                <button onclick="viewTenantLease('${t.id}')" 
+                class="flex-1 bg-indigo-50 text-indigo-700 py-3 rounded-xl font-bold border border-indigo-100 hover:bg-indigo-100 transition">
+                    <i class="fas fa-file-contract mr-2"></i> ${isDigitallySigned ? 'View Signed Lease' : 'View Uploaded Lease'}
+                </button>
+                <button onclick="act_deleteLease('${t.id}')" 
+                class="px-4 bg-rose-50 text-rose-600 py-3 rounded-xl font-bold border border-rose-100 hover:bg-rose-100 transition" title="Delete Lease">
+                    <i class="fas fa-trash"></i>
+                </button>
+            </div>`;
     } else {
-        // --- ADDED: Manual Lease Upload if missing ---
         leaseArea.innerHTML = `
             <div class="p-4 bg-slate-50 border-2 border-dashed border-slate-200 rounded-xl">
-                <p class="text-[10px] font-bold text-slate-400 uppercase text-center mb-2">No digital lease on file</p>
+                <p class="text-[10px] font-bold text-slate-400 uppercase text-center mb-2">No lease on file</p>
                 <label class="cursor-pointer bg-white border border-slate-300 text-slate-600 w-full py-2 rounded-lg text-xs font-bold transition flex items-center justify-center gap-2 hover:bg-slate-50">
-                    <i class="fas fa-file-upload"></i> Upload Lease
+                    <i class="fas fa-file-upload"></i> Upload Lease PDF
                     <input type="file" class="hidden" accept=".pdf" onchange="act_manualLeaseUpload(this, '${t.id}')">
                 </label>
             </div>`;
@@ -2876,61 +2884,104 @@ async function act_saveListing(e) {
     openModal('modal-view-tenant'); 
 }
 
+    function viewTenantLease(tenantId) {
+    const t = state.tenants.find(x => x.id === tenantId);
+    if (!t || !t.lease_url) return;
+
+    // Only open the signature certificate viewer if BOTH parties actually digitally signed via Kozeyy
+    if (t.lease_signed_at && t.owner_signed_at) {
+        openLeaseViewer(t.lease_url, t.id, t.name, t.lease_signed_at, t.owner_signed_at);
+    } else {
+        // Externally uploaded PDFs open directly without fabricated signature timestamps
+        window.open(t.lease_url, '_blank');
+    }
+}
+    
    async function act_manualLeaseUpload(input, tenantId) {
     if (!input.files || !input.files[0]) return;
     const file = input.files[0];
 
-    // Temporarily change the prompt input to a date picker for better accuracy
-    const promptInput = document.getElementById('prompt-input');
-    const originalType = promptInput.type;
-    promptInput.type = 'date';
-    
-    openPrompt("Select the date the lease was signed:", async (dateVal) => {
-        // Revert prompt type back to text for future use
-        promptInput.type = originalType;
-        
-        if (!dateVal) {
-            showToast("Upload cancelled: Signature date is required.", "error");
-            input.value = ""; // Reset file input
-            return;
+    showToast("Uploading document...");
+
+    try {
+        const publicUrl = await uploadFile(file, 'leases');
+        if (!publicUrl) {
+            throw new Error("Could not generate file URL.");
         }
 
-        // Trigger visual "Working" state
-        showToast("Uploading document...");
-        
-        try {
-            const publicUrl = await uploadFile(file, 'leases');
-            
-            if (publicUrl) {
-                // Convert selected local date to ISO
-                const selectedDate = new Date(dateVal + 'T12:00:00').toISOString();
-                
+        // Do not fabricate tenant/landlord signature dates for manually uploaded PDFs
+        const { error } = await supabaseClient
+            .from('tenants')
+            .update({ 
+                lease_url: publicUrl,
+                lease_signed_at: null,
+                owner_signed_at: null
+            })
+            .eq('id', tenantId);
+
+        if (error) throw error;
+
+        showToast("Lease attached successfully!");
+        await fetchData();
+        renderAll();
+        renderLeases();
+
+        const viewModal = document.getElementById('modal-view-tenant');
+        if (viewModal && !viewModal.classList.contains('hidden-section')) {
+            act_viewTenant(tenantId);
+        }
+    } catch (err) {
+        console.error("Manual Upload Error:", err);
+        showToast("Upload failed: " + err.message, "error");
+        renderAll();
+        renderLeases();
+    } finally {
+        input.value = "";
+    }
+}
+
+async function act_deleteLease(tenantId) {
+    openPlatformConfirm(
+        "Delete Lease Document?",
+        "This will remove the current lease from this tenant's record so you can upload a new one.",
+        async () => {
+            try {
+                const tenant = state.tenants.find(t => t.id === tenantId);
+                if (tenant && tenant.lease_url && tenant.lease_url.includes('/leases/')) {
+                    const filePath = tenant.lease_url.split('/leases/')[1]?.split('?')[0];
+                    if (filePath) {
+                        await supabaseClient.storage.from('leases').remove([decodeURIComponent(filePath)]);
+                    }
+                }
+
                 const { error } = await supabaseClient
                     .from('tenants')
-                    .update({ 
-                        lease_url: publicUrl,
-                        lease_signed_at: selectedDate,
-                        owner_signed_at: selectedDate // For manual bypass, we set both to the same date
+                    .update({
+                        lease_url: null,
+                        lease_signed_at: null,
+                        owner_signed_at: null
                     })
                     .eq('id', tenantId);
 
-                if (!error) {
-                    showToast("Lease attached successfully!");
-                    await fetchData(); // Refresh global state
-                    renderAll(); // Re-render tables (This stops the "spinning" feeling)
-                } else {
-                    throw error;
+                if (error) throw error;
+
+                showToast("Lease deleted. You can now upload a new lease.");
+                await fetchData();
+                renderAll();
+                renderLeases();
+
+                const viewModal = document.getElementById('modal-view-tenant');
+                if (viewModal && !viewModal.classList.contains('hidden-section')) {
+                    act_viewTenant(tenantId);
                 }
-            } else {
-                throw new Error("Could not generate file URL.");
+            } catch (err) {
+                console.error("Delete Lease Error:", err);
+                showToast("Failed to delete lease: " + err.message, "error");
             }
-        } catch (err) {
-            console.error("Manual Upload Error:", err);
-            showToast("Upload failed: " + err.message, "error");
-            renderAll(); // Force re-render to clear any UI artifacts
         }
-    });
+    );
 }
+    
     function openLeaseViewer(url, id, tName, tDate, oDate) {
     const oName = document.getElementById('owner-name-display')?.innerText || "Landlord";
     
@@ -3169,7 +3220,8 @@ function act_markAsSigned(appId) {
                     owner_id: ownerId,
                     address: finalAddress,
                     lease_url: app.lease_url, // Saves the uploaded PDF as the official lease
-                    lease_signed_at: now
+                    lease_signed_at: null,
+                    owner_signed_at: null
                 };
 
                 const { data: existing } = await supabaseClient.from('tenants').select('id').eq('email', app.email).maybeSingle();
@@ -4153,38 +4205,42 @@ function renderLeases() {
 
     activeTenants.forEach(t => {
         let actionHtml = '';
-        
-        // Use the signing date if it exists, otherwise leave blank
-        const rawDate = t.lease_signed_at || t.owner_signed_at || "";
-        const formattedDate = rawDate ? rawDate.split('T')[0] : "";
+        let statusHtml = '';
+        const isDigitallySigned = Boolean(t.lease_signed_at && t.owner_signed_at);
 
-        // The Calendar Input:
-        const dateHtml = `
-            <input type="date" 
-                value="${formattedDate}" 
-                onchange="act_updateLeaseDate(this.value, '${t.id}')"
-                class="bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-xs font-bold text-slate-700 focus:ring-2 focus:ring-indigo-500 outline-none cursor-pointer hover:bg-white transition"
-            >`;
-
-        if (t.lease_url) {
-            actionHtml = `
-                <button onclick="openLeaseViewer('${t.lease_url}', '${t.id}', '${t.name}', '${t.lease_signed_at}', '${t.owner_signed_at}')" 
-                class="bg-indigo-50 text-indigo-700 px-4 py-2 rounded-xl text-xs font-bold hover:bg-indigo-100 transition">
-                    <i class="fas fa-file-pdf mr-1"></i> View Lease
-                </button>`;
-        } else {
+        if (!t.lease_url) {
+            statusHtml = `<span class="text-xs text-slate-400 italic">No lease uploaded</span>`;
             actionHtml = `
                 <label class="cursor-pointer bg-white border border-slate-300 text-slate-600 px-4 py-2 rounded-xl text-[11px] font-bold transition flex items-center justify-center gap-2 hover:bg-slate-50 w-fit ml-auto shadow-sm">
                     <i class="fas fa-file-upload"></i> Upload PDF
                     <input type="file" class="hidden" accept=".pdf" onchange="act_manualLeaseUpload(this, '${t.id}')">
                 </label>`;
+        } else {
+            if (isDigitallySigned) {
+                const signedDate = new Date(t.lease_signed_at).toLocaleDateString();
+                statusHtml = `<span class="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-lg"><i class="fas fa-certificate"></i> Digitally Signed (${signedDate})</span>`;
+            } else {
+                statusHtml = `<span class="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 bg-slate-100 px-2.5 py-1 rounded-lg" title="Uploaded manually; signatures are inside the PDF only"><i class="fas fa-file-upload text-slate-400"></i> Uploaded PDF (External)</span>`;
+            }
+
+            actionHtml = `
+                <div class="flex items-center justify-end gap-2">
+                    <button onclick="viewTenantLease('${t.id}')" 
+                    class="bg-indigo-50 text-indigo-700 px-4 py-2 rounded-xl text-xs font-bold hover:bg-indigo-100 transition">
+                        <i class="fas fa-file-pdf mr-1"></i> View Lease
+                    </button>
+                    <button onclick="act_deleteLease('${t.id}')" 
+                    class="bg-rose-50 text-rose-600 px-3 py-2 rounded-xl text-xs font-bold hover:bg-rose-100 transition" title="Delete Lease">
+                        <i class="fas fa-trash"></i>
+                    </button>
+                </div>`;
         }
         
         tbody.innerHTML += `
         <tr class="hover:bg-slate-50 transition border-b border-slate-100">
             <td class="p-5 font-bold text-slate-700">${t.name}</td>
             <td class="p-5 text-slate-500 text-sm">${t.address || 'N/A'}</td>
-            <td class="p-5">${dateHtml}</td>
+            <td class="p-5">${statusHtml}</td>
             <td class="p-5 text-right">${actionHtml}</td>
         </tr>`;
     });
