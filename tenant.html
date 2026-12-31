@@ -248,8 +248,23 @@
                 </div>
                 
                 <div id="insurance-verified" class="hidden-section bg-white p-6 rounded-2xl shadow-sm border border-slate-200 border-l-4 border-l-emerald-500">
-                    <div class="flex justify-between items-start mb-4"><div class="flex items-center gap-3"><div class="w-10 h-10 bg-emerald-100 rounded-full flex items-center justify-center text-emerald-600"><i class="fas fa-check"></i></div><div><h3 class="font-bold text-slate-800">Verified</h3><p class="text-xs text-slate-500" id="ins-date">Oct 12, 2023</p></div></div><span class="bg-emerald-100 text-emerald-800 px-2 py-1 rounded-full text-[10px] font-bold uppercase">Active</span></div>
-                    <div class="p-3 bg-slate-50 rounded-lg border border-slate-200 flex items-center gap-3"><i class="fas fa-file-pdf text-red-500 text-xl"></i><p class="text-sm font-medium text-slate-800">policy_doc.pdf</p></div>
+                    <div class="flex justify-between items-start mb-4">
+                        <div class="flex items-center gap-3">
+                            <div class="w-10 h-10 bg-emerald-100 rounded-full flex items-center justify-center text-emerald-600"><i class="fas fa-check"></i></div>
+                            <div>
+                                <h3 class="font-bold text-slate-800">Policy On File</h3>
+                                <p class="text-xs text-slate-500" id="ins-date">Active Policy</p>
+                            </div>
+                        </div>
+                        <span class="bg-emerald-100 text-emerald-800 px-2 py-1 rounded-full text-[10px] font-bold uppercase">Active</span>
+                    </div>
+                    <div class="p-3 bg-slate-50 rounded-lg border border-slate-200 flex items-center justify-between gap-3">
+                        <div class="flex items-center gap-3 min-w-0">
+                            <i class="fas fa-file-shield text-indigo-500 text-xl flex-none"></i>
+                            <p class="text-sm font-medium text-slate-800 truncate" id="ins-filename">policy_doc.pdf</p>
+                        </div>
+                        <a id="ins-view-link" href="#" target="_blank" class="hidden-section text-xs font-bold text-indigo-600 hover:underline flex-none">View</a>
+                    </div>
                     <button onclick="resetInsurance()" class="mt-4 text-xs text-red-400 hover:text-red-500 underline w-full text-center">Remove Policy</button>
                 </div>
             </div>
@@ -728,12 +743,39 @@ if (globalData.user && globalData.user.owner_id) {
                 document.getElementById('display-unit').innerText = user.unit;
             } else { document.getElementById('unit-info-container').classList.add('hidden-section'); }
 
-            if(user.insurance_active) {
-                 document.getElementById('insurance-missing').classList.add('hidden-section');
-                 document.getElementById('insurance-verified').classList.remove('hidden-section');
+            if (user.insurance_active) {
+                document.getElementById('insurance-missing').classList.add('hidden-section');
+                document.getElementById('insurance-verified').classList.remove('hidden-section');
+
+                const dateEl = document.getElementById('ins-date');
+                if (dateEl) {
+                    dateEl.innerText = user.insurance_uploaded_at
+                        ? `Uploaded ${new Date(user.insurance_uploaded_at).toLocaleDateString()}`
+                        : 'Active Policy';
+                }
+
+                const nameEl = document.getElementById('ins-filename');
+                if (nameEl) {
+                    if (user.insurance_url) {
+                        const rawName = decodeURIComponent(user.insurance_url.split('/').pop().split('?')[0]);
+                        nameEl.innerText = rawName || 'insurance_policy.pdf';
+                    } else {
+                        nameEl.innerText = 'policy_doc.pdf';
+                    }
+                }
+
+                const viewEl = document.getElementById('ins-view-link');
+                if (viewEl) {
+                    if (user.insurance_url) {
+                        viewEl.href = user.insurance_url;
+                        viewEl.classList.remove('hidden-section');
+                    } else {
+                        viewEl.classList.add('hidden-section');
+                    }
+                }
             } else {
-                 document.getElementById('insurance-missing').classList.remove('hidden-section');
-                 document.getElementById('insurance-verified').classList.add('hidden-section');
+                document.getElementById('insurance-missing').classList.remove('hidden-section');
+                document.getElementById('insurance-verified').classList.add('hidden-section');
             }
             
             const toggle = document.getElementById('toggle-credit');
@@ -1453,24 +1495,107 @@ async function verifySession() {
     window.location.href = 'login.html';
 }
         
-        async function uploadInsurance() { 
-        const input = document.createElement('input'); 
-        input.type = 'file'; 
-        input.onchange = async () => { 
-            const { error } = await supabaseClient.from('tenants').update({ insurance_active: true }).eq('id', USER_ID); 
-            if (error) return showToast("Error saving insurance: " + error.message, 'error');
-            showToast("Insurance Policy Uploaded!"); 
-            render(false); 
-        }; 
-        input.click(); 
+        async function uploadInsurance() {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = '.pdf, .jpg, .jpeg, .png, .webp';
+
+        input.onchange = async () => {
+            const file = input.files && input.files[0];
+            if (!file) return;
+
+            if (file.size > 10 * 1024 * 1024) {
+                return showToast("File is too large (max 10MB).", "error");
+            }
+
+            await verifySession();
+            showToast("Uploading insurance policy...");
+
+            const fileExt = (file.name.split('.').pop() || 'pdf').toLowerCase();
+            const safeName = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${fileExt}`;
+            const filePath = `${USER_ID}/${safeName}`;
+
+            try {
+                const { error: uploadError } = await supabaseClient.storage
+                    .from('insurance')
+                    .upload(filePath, file, {
+                        contentType: file.type || 'application/pdf',
+                        upsert: false
+                    });
+
+                if (uploadError) throw uploadError;
+
+                const { data: { publicUrl } } = supabaseClient.storage
+                    .from('insurance')
+                    .getPublicUrl(filePath);
+
+                const uploadedAt = new Date().toISOString();
+                const { error: dbErr } = await supabaseClient
+                    .from('tenants')
+                    .update({
+                        insurance_active: true,
+                        insurance_url: publicUrl,
+                        insurance_uploaded_at: uploadedAt
+                    })
+                    .eq('id', USER_ID);
+
+                if (dbErr) {
+                    await supabaseClient.storage.from('insurance').remove([filePath]);
+                    throw dbErr;
+                }
+
+                // Non-blocking notification to owner
+                if (globalData.user?.owner_id) {
+                    sendEmail(globalData.user.owner_id, "Tenant Uploaded Insurance", "alert", {
+                        title: "Renters Insurance Uploaded",
+                        message: `${globalData.user.name || 'Your tenant'} has uploaded their renters insurance policy.`,
+                        actionLink: "https://kozeyy.com/owner.html",
+                        actionText: "View Tenant"
+                    }).catch(() => {});
+                }
+
+                showToast("Insurance Policy Uploaded!");
+                await render(false);
+            } catch (err) {
+                console.error("Insurance upload error:", err);
+                showToast("Upload failed: " + err.message, "error");
+            }
+        };
+
+        input.click();
     }
 
-    async function resetInsurance() { 
+    async function resetInsurance() {
         openPlatformConfirm("Remove Policy?", "Are you sure you want to remove your insurance policy?", async () => {
-            const { error } = await supabaseClient.from('tenants').update({ insurance_active: false }).eq('id', USER_ID); 
-            if (error) return showToast("Error removing insurance: " + error.message, 'error');
-            render(false); 
+            try {
+                await verifySession();
+                const url = globalData.user?.insurance_url;
+                if (url && url.includes('/insurance/')) {
+                    const filePath = url.split('/insurance/')[1]?.split('?')[0];
+                    if (filePath) {
+                        await supabaseClient.storage.from('insurance').remove([decodeURIComponent(filePath)]);
+                    }
+                }
+
+                const { error } = await supabaseClient
+                    .from('tenants')
+                    .update({
+                        insurance_active: false,
+                        insurance_url: null,
+                        insurance_uploaded_at: null
+                    })
+                    .eq('id', USER_ID);
+
+                if (error) throw error;
+
+                showToast("Insurance policy removed.");
+                await render(false);
+            } catch (err) {
+                console.error("Remove insurance error:", err);
+                showToast("Error removing insurance: " + err.message, "error");
+            }
         });
+    }
     }
         function toggleModal(id) { const el = document.getElementById(id); if(el) el.classList.toggle('hidden-section'); }
 
