@@ -363,6 +363,7 @@
                     </div>
                 </div>
                 <div class="mt-8 text-center"><a href="#" onclick="event.preventDefault(); signOutTenant();" class="text-red-500 text-sm font-medium hover:underline">Sign Out</a><p class="text-xs text-slate-300 mt-4">Founder Edition 1.0.0</p></div>
+            </div>
         </div>
     </main>
 
@@ -1234,7 +1235,7 @@ function viewInvoice(id) {
     const validStripeId = inv.landlord_stripe_id || cachedOwnerStripeId;
 
     // 3. PAYMENT STATE LOGIC
-   if (paidRaw >= (totalRaw + dynamicFee - 0.01)) {
+   if (inv.status === 'Paid' || paidRaw >= (totalRaw + dynamicFee - 0.01)) {
         feeSection.classList.add('hidden-section'); 
         totalEl.innerText = `$0.00`; 
         payBtnContainer.innerHTML = `<div class="w-full bg-emerald-50 text-emerald-700 text-center py-4 rounded-xl font-bold uppercase mt-4 border border-emerald-200">Fully Paid</div>`; 
@@ -1431,19 +1432,6 @@ function viewInvoice(id) {
                 showToast("Error: " + err.message, 'error');
             }
         }
-
-async function verifySession() {
-    const { data: { session }, error } = await supabaseClient.auth.getSession();
-    if (error || !session) {
-        localStorage.removeItem('kozeyy_user_id');
-        window.location.href = 'login.html';
-        return;
-    }
-    USER_ID = session.user.id;
-    if (session.user.id !== localStorage.getItem('kozeyy_user_id')) {
-        localStorage.setItem('kozeyy_user_id', session.user.id);
-    }
-}
 
 async function verifySession() {
     const { data: { session }, error } = await supabaseClient.auth.getSession();
