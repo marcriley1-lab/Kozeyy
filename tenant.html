@@ -91,7 +91,7 @@
             <a href="mailto:support@kozeyy.com?subject=Kozeyy%20Resident%20Feedback" class="flex items-center text-xs text-indigo-300 hover:text-white transition mt-1">
                 <i class="fas fa-comment-dots mr-2"></i> Contact Support
             </a>
-            <a href="login.html" class="text-xs text-indigo-400 hover:text-white flex items-center transition">
+            <a href="#" onclick="event.preventDefault(); signOutTenant();" class="text-xs text-indigo-400 hover:text-white flex items-center transition">
                 <i class="fas fa-sign-out-alt mr-2"></i> Sign Out
             </a>
         </div>
@@ -362,8 +362,7 @@
                         <div class="relative inline-block w-12 mr-2 align-middle select-none transition duration-200 ease-in"><input type="checkbox" name="toggle" id="toggle-credit" class="toggle-checkbox absolute block w-6 h-6 rounded-full bg-white border-4 appearance-none cursor-pointer border-slate-300" onclick="handleCreditToggle()"/><label for="toggle-credit" class="toggle-label block overflow-hidden h-6 rounded-full bg-slate-300 cursor-pointer"></label></div>
                     </div>
                 </div>
-                <div class="mt-8 text-center"><a href="login.html" class="text-red-500 text-sm font-medium hover:underline">Sign Out</a><p class="text-xs text-slate-300 mt-4">Founder Edition 1.0.0</p></div>
-            </div>
+                <div class="mt-8 text-center"><a href="#" onclick="event.preventDefault(); signOutTenant();" class="text-red-500 text-sm font-medium hover:underline">Sign Out</a><p class="text-xs text-slate-300 mt-4">Founder Edition 1.0.0</p></div>
         </div>
     </main>
 
@@ -526,7 +525,18 @@
         if(window.supabase) supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
         
         // --- USER ID LOGIC ---
-        const USER_ID = localStorage.getItem('kozeyy_user_id'); 
+        let USER_ID = localStorage.getItem('kozeyy_user_id');
+
+async function getTenantAuthHeaders() {
+    const { data: { session } } = await supabaseClient.auth.getSession();
+    if (!session) throw new Error("Session expired. Please log in again.");
+    USER_ID = session.user.id;
+    return {
+        'Content-Type': 'application/json',
+        'apikey': SUPABASE_KEY,
+        'Authorization': `Bearer ${session.access_token}`
+    };
+} 
         
         let globalData = { user: null, invoices: [], msgs: [], maint: [] };
         let locallyReadIds = new Map(JSON.parse(localStorage.getItem('kozeyy_read_map') || '[]'));
@@ -555,37 +565,31 @@
 
           // --- TENANT MASTER CALCULATOR (Consistent with Owner Dashboard) ---
  function calculateOverdueDetails(inv, globalSettings = {}) {
-    if (!inv.date) return { isOverdue: false, daysLate: 0, fee: 0, isCapped: false };
+    if (!inv.date || inv.fee_applied || inv.status === 'Paid') {
+        return { isOverdue: false, daysLate: 0, fee: 0, isCapped: false };
+    }
 
-    // 1. Determine the timezone of the RENTAL PROPERTY (defaults to Eastern if unknown)
-    const propertyState = inv.state || inv.tenant_state || 'GA';
+    const propertyState = inv.property_state || inv.state || inv.tenant_state || globalData.user?.state || 'GA';
     const tz = stateTimezones[propertyState] || 'America/New_York';
 
-    // 2. Get the current exact date & time IN THE PROPERTY'S TIMEZONE
     const nowInPropertyZone = new Date(new Date().toLocaleString("en-US", { timeZone: tz }));
-    nowInPropertyZone.setHours(0, 0, 0, 0); // Normalize to local midnight
+    nowInPropertyZone.setHours(0, 0, 0, 0);
 
-    // 3. Parse the Due Date (inv.date is "YYYY-MM-DD")
     const parts = inv.date.split('-');
     const dueDate = new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, parseInt(parts[2]));
     dueDate.setHours(0, 0, 0, 0);
 
-    // 4. Add the Grace Period (in full days)
-    const grace = inv.grace_period !== undefined 
-        ? parseInt(inv.grace_period) 
+    const grace = inv.grace_period !== undefined
+        ? parseInt(inv.grace_period)
         : parseInt(globalSettings.grace_period || 0);
 
     const deadline = new Date(dueDate);
     deadline.setDate(deadline.getDate() + grace);
 
-    // 5. Compare: Late fee applies ONLY if today in the PROPERTY'S timezone is past deadline
     const isOverdue = nowInPropertyZone > deadline && inv.status !== 'Paid';
-    let daysLate = 0;
-    let fee = 0;
-    let isCapped = false;
+    let daysLate = 0, fee = 0, isCapped = false;
 
     if (isOverdue) {
-        // Calculate whole calendar days late in that timezone
         const diffTime = nowInPropertyZone.getTime() - deadline.getTime();
         daysLate = Math.max(1, Math.floor(diffTime / (1000 * 60 * 60 * 24)));
 
@@ -596,12 +600,8 @@
 
             if (fType === 'Daily') {
                 fee = fVal * daysLate;
-                // Cap daily fees at 10% of base invoice
                 const maxCap = invoiceTotal * 0.10;
-                if (fee >= maxCap) {
-                    fee = maxCap;
-                    isCapped = true;
-                }
+                if (fee >= maxCap) { fee = maxCap; isCapped = true; }
             } else if (fType === 'Percentage') {
                 fee = invoiceTotal * (fVal / 100);
             } else {
@@ -609,8 +609,17 @@
             }
         }
     }
+    return { isOverdue, daysLate, fee: Number(fee.toFixed(2)), isCapped };
+}
 
-    return { isOverdue, daysLate, fee, isCapped };
+function parseDateStr(str) {
+    if (!str) return new Date();
+    if (typeof str === 'string' && str.includes('-') && !str.includes('T')) {
+        const [y, m, d] = str.split('-').map(Number);
+        if (y && m && d) return new Date(y, m - 1, d, 12, 0, 0);
+    }
+    const d = new Date(str);
+    return isNaN(d.getTime()) ? new Date() : d;
 }
        // --- MAIN RENDER FUNCTION ---
         async function render(skipFetch = false) {
@@ -630,29 +639,23 @@
                 // --- OWNER NAME & STRIPE ID CACHING LOGIC ---
                // Optimized lookup to fetch whatever name is in the database
 if (globalData.user && globalData.user.owner_id) {
-    if (!cachedOwnerName) {
-        // We only select 'name' because selecting missing columns causes the query to fail
+    if (!cachedOwnerName || !cachedOwnerStripeId) {
         const { data: owner, error } = await supabaseClient
             .from('owners')
-            .select('name') 
+            .select('name, stripe_account_id, stripe_onboarded')
             .eq('id', globalData.user.owner_id)
             .maybeSingle();
-            
-        if (owner && owner.name) {
-            // Success: cachedOwnerName is now set to your DB value (Marcus Riley)
-            cachedOwnerName = owner.name; 
+
+        if (owner) {
+            cachedOwnerName = owner.name || "Property Manager";
+            cachedOwnerStripeId = (owner.stripe_onboarded && owner.stripe_account_id) ? owner.stripe_account_id : null;
         } else {
-            // If the query fails or name is empty, it stays as Property Manager
-            console.error("Owner name not found in DB:", error);
-            cachedOwnerName = "Property Manager"; 
+            console.error("Owner not found in DB:", error);
+            cachedOwnerName = "Property Manager";
         }
     }
-    
-    // Update the UI
     const headerName = document.getElementById('msg-header-name');
-    if (headerName && cachedOwnerName) {
-        headerName.innerText = cachedOwnerName;
-    }
+    if (headerName && cachedOwnerName) headerName.innerText = cachedOwnerName;
 }
                 
                 // Message Merge
@@ -724,7 +727,7 @@ if (globalData.user && globalData.user.owner_id) {
                 document.getElementById('display-unit').innerText = user.unit;
             } else { document.getElementById('unit-info-container').classList.add('hidden-section'); }
 
-            if(user.insurance) {
+            if(user.insurance_active) {
                  document.getElementById('insurance-missing').classList.add('hidden-section');
                  document.getElementById('insurance-verified').classList.remove('hidden-section');
             } else {
@@ -738,8 +741,10 @@ if (globalData.user && globalData.user.owner_id) {
             const currentInvStr = JSON.stringify(invoices);
             if (currentInvStr !== lastRenderedState.invoices) {
                 const unpaid = invoices.filter(i => { 
-                    const bal = i.total - (i.amount_paid || 0); 
-                    return bal > 0 && i.status !== 'Paid'; 
+                    if (i.status === 'Paid') return false;
+                    const calc = calculateOverdueDetails(i);
+                    const bal = (Number(i.total || 0) + calc.fee) - Number(i.amount_paid || 0); 
+                    return bal > 0.009; 
                 });
 
                 let grandTotal = 0;
@@ -750,31 +755,24 @@ if (globalData.user && globalData.user.owner_id) {
                 
                 if(unpaid.length > 0) { 
                     unpaid.forEach(i => { 
-                        // --- FIX START: Account for Pending ACH ---
-                        const pending = i.pending_amount || 0;
-                        const paid = i.amount_paid || 0;
-                        
-                        // "Effective Balance" is what's left after Paid AND Pending
-                        let effectiveBalance = i.total - paid - pending;
-                        
-                        // Master Calculator for overdue fees
+                        const pending = Number(i.pending_amount || 0);
+                        const paid = Number(i.amount_paid || 0);
                         const calc = calculateOverdueDetails(i);
+                        const effectiveBalance = (Number(i.total || 0) + calc.fee) - paid - pending;
                         
                         let finalDisplayAmount = 0;
                         let isFullyProcessing = false;
 
-                        // If pending payment covers the balance (or more, due to fees), treat as processing
-                        if (effectiveBalance <= 0 && pending > 0) {
+                        if (effectiveBalance <= 0.009 && pending > 0) {
                             finalDisplayAmount = 0; 
                             isFullyProcessing = true;
                         } else {
-                            // Otherwise, calculate what is legally due right now
-                            finalDisplayAmount = Math.max(0, effectiveBalance) + calc.fee;
+                            finalDisplayAmount = Math.max(0, effectiveBalance);
                             grandTotal += finalDisplayAmount;
                             activeUnpaidCount++;
                         }
                         
-                        const displayDate = new Date(i.date).toLocaleDateString();
+                        const displayDate = parseDateStr(i.date).toLocaleDateString();
 
                         // -- Dynamic UI Generation --
                         let statusHtml = '';
@@ -854,8 +852,9 @@ if (globalData.user && globalData.user.owner_id) {
                 } else {
                     historyItems.forEach(i => { 
                         const totalAmt = i.total; 
-                        hBody.innerHTML += `<tr class="hover:bg-slate-50 transition border-b border-slate-100"><td class="p-4 text-slate-500">${i.paid_date || i.date || '-'}</td><td class="p-4 text-slate-800 font-medium">Invoice #${i.invoice_num || '---'}</td><td class="p-4 font-bold">$${totalAmt.toLocaleString()}</td><td class="p-4 text-right"><button onclick="viewInvoice('${i.id}')" class="text-indigo-600 font-bold text-xs hover:underline">View</button> <span class="bg-emerald-100 text-emerald-700 px-2 py-1 rounded text-xs font-bold uppercase ml-2">Paid</span></td></tr>`; 
-                        hMob.innerHTML += `<div class="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex justify-between items-center" onclick="viewInvoice('${i.id}')"><div><p class="font-bold text-slate-800 text-sm">Invoice #${i.invoice_num || '---'}</p><p class="text-xs text-slate-500">${i.paid_date || i.date}</p></div><div class="text-right"><p class="font-bold text-slate-900">$${totalAmt.toLocaleString()}</p><span class="text-[10px] font-bold text-emerald-600 uppercase">Paid</span></div></div>`;
+                        const paidDisplay = (i.paid_date || i.date) ? parseDateStr(i.paid_date || i.date).toLocaleDateString() : '-';
+                        hBody.innerHTML += `<tr class="hover:bg-slate-50 transition border-b border-slate-100"><td class="p-4 text-slate-500">${paidDisplay}</td><td class="p-4 text-slate-800 font-medium">Invoice #${i.invoice_num || '---'}</td><td class="p-4 font-bold">$${totalAmt.toLocaleString()}</td><td class="p-4 text-right"><button onclick="viewInvoice('${i.id}')" class="text-indigo-600 font-bold text-xs hover:underline">View</button> <span class="bg-emerald-100 text-emerald-700 px-2 py-1 rounded text-xs font-bold uppercase ml-2">Paid</span></td></tr>`; 
+                        hMob.innerHTML += `<div class="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex justify-between items-center" onclick="viewInvoice('${i.id}')"><div><p class="font-bold text-slate-800 text-sm">Invoice #${i.invoice_num || '---'}</p><p class="text-xs text-slate-500">${paidDisplay}</p></div><div class="text-right"><p class="font-bold text-slate-900">$${totalAmt.toLocaleString()}</p><span class="text-[10px] font-bold text-emerald-600 uppercase">Paid</span></div></div>`;
                     });
                 }
                 lastRenderedState.invoices = currentInvStr;
@@ -906,8 +905,8 @@ if (globalData.user && globalData.user.owner_id) {
                     // Populate Details
                     document.getElementById('lease-detail-address').innerText = globalData.user.address || 'Primary Residence';
                     document.getElementById('lease-detail-rent').innerText = `$${parseInt(globalData.user.rent_amount || 0).toLocaleString()}`;
-                    document.getElementById('lease-detail-start').innerText = globalData.user.lease_start ? new Date(globalData.user.lease_start).toLocaleDateString() : 'N/A';
-                    document.getElementById('lease-detail-end').innerText = globalData.user.lease_end ? new Date(globalData.user.lease_end).toLocaleDateString() : 'N/A';
+                    document.getElementById('lease-detail-start').innerText = globalData.user.lease_start ? parseDateStr(globalData.user.lease_start).toLocaleDateString() : 'N/A';
+                    document.getElementById('lease-detail-end').innerText = globalData.user.lease_end ? parseDateStr(globalData.user.lease_end).toLocaleDateString() : 'N/A';
                     
                     const signedDate = globalData.user.lease_signed_at ? new Date(globalData.user.lease_signed_at).toLocaleDateString() : 'Active';
                     document.getElementById('lease-detail-signed').innerText = signedDate;
@@ -1152,6 +1151,7 @@ if (globalData.user && globalData.user.owner_id) {
     } catch(err) {
         console.error("Maintenance error:", err);
         showToast("Error: Request not saved.", 'error');
+    } finally {
         btn.disabled = false;
         btn.innerText = originalText;
     }
@@ -1160,15 +1160,9 @@ if (globalData.user && globalData.user.owner_id) {
     async function checkReturnParams() {
         const params = new URLSearchParams(window.location.search);
         if (params.get('sub') === 'active') {
-            toggleModal('processingModal'); 
-            try { 
-                await supabaseClient.from('tenants').update({ credit_reporting: true }).eq('id', USER_ID); 
-                if (globalData.user) globalData.user.credit_reporting = true; 
-                showToast("Credit Reporting Activated Successfully! 🚀");
-                window.history.replaceState({}, document.title, window.location.pathname); 
-                render(false); 
-            } catch(e) { console.error(e); } 
-            toggleModal('processingModal'); 
+            showToast("Credit Reporting checkout completed! Syncing...", "success");
+            window.history.replaceState({}, document.title, window.location.pathname);
+            setTimeout(async () => { await render(false); }, 1800);
         }
  
 if (params.get('success') === 'true') {
@@ -1199,7 +1193,7 @@ function viewInvoice(id) {
     const totalDueWithFees = currentBaseBalance + dynamicFee;
 
     // 2. BASIC UI POPULATION
-    const invoiceDueDate = new Date(inv.date);
+    const invoiceDueDate = parseDateStr(inv.date);
 
     document.getElementById('inv-id').innerText = inv.invoice_num || inv.id.slice(0,8);
     document.getElementById('inv-date').innerText = invoiceDueDate.toLocaleDateString();
@@ -1240,7 +1234,7 @@ function viewInvoice(id) {
     const validStripeId = inv.landlord_stripe_id || cachedOwnerStripeId;
 
     // 3. PAYMENT STATE LOGIC
-    if (paidRaw >= (totalRaw + dynamicFee)) {
+   if (paidRaw >= (totalRaw + dynamicFee - 0.01)) {
         feeSection.classList.add('hidden-section'); 
         totalEl.innerText = `$0.00`; 
         payBtnContainer.innerHTML = `<div class="w-full bg-emerald-50 text-emerald-700 text-center py-4 rounded-xl font-bold uppercase mt-4 border border-emerald-200">Fully Paid</div>`; 
@@ -1334,35 +1328,21 @@ function viewInvoice(id) {
     toggleModal('processingModal');
     
     try {
+        const headers = await getTenantAuthHeaders();
         const response = await fetch(FUNCTION_URL, { 
             method: 'POST', 
-            headers: { 
-                'Content-Type': 'application/json', 
-                'Authorization': `Bearer ${SUPABASE_KEY}` 
-            }, 
+            headers,
             body: JSON.stringify({ 
                 action: 'create-checkout-session', 
                 invoiceId: invoiceId, 
-                amount: baseAmount, 
-                fee: fee, 
-                tenantId: USER_ID, 
                 paymentMethod: method 
             }) 
         });
 
         const data = await response.json(); 
-        
-        if(data.error) throw new Error(data.error);
-        
-        if (data.url) {
-    window.location.href = data.url; // Safe hosted redirect
-} else if (data.id && stripe) {
-    const result = await stripe.redirectToCheckout({ sessionId: data.id });
-    if (result.error) throw result.error;
-} else {
-    throw new Error("Stripe checkout could not be loaded. Please disable ad-blockers and try again.");
-}
-        
+        if (data.error) throw new Error(data.error);
+        if (data.url) window.location.href = data.url;
+        else throw new Error("Stripe checkout could not be loaded. Please try again.");
     } catch (err) { 
         toggleModal('processingModal'); 
         showToast("Payment Error: " + err.message, 'error'); 
@@ -1389,25 +1369,23 @@ function viewInvoice(id) {
                             // --- REPLACE WITH YOUR ACTUAL PRICE ID ---
                             const priceId = 'price_YOUR_STRIPE_PRICE_ID_HERE'; 
 
+                            const headers = await getTenantAuthHeaders();
                             const response = await fetch(FUNCTION_URL, { 
                                 method: 'POST', 
-                                headers: { 
-                                    'Content-Type': 'application/json', 
-                                    'Authorization': `Bearer ${SUPABASE_KEY}` 
-                                }, 
+                                headers,
                                 body: JSON.stringify({ 
-                                    action: 'create-subscription', // Aligns with quickaction.txt
-                                    type: 'credit-builder',
-                                    tenantId: USER_ID
+                                    action: 'create-subscription',
+                                    type: 'credit-builder'
                                 }) 
                             });
                             
                             const data = await response.json(); 
                             if (data.error) throw new Error(data.error); 
                             
-                            if (data.id) {
-                                const result = await stripe.redirectToCheckout({ sessionId: data.id });
-                                if (result.error) throw result.error;
+                            if (data.url) {
+                                window.location.href = data.url;
+                            } else {
+                                throw new Error("Checkout URL missing.");
                             }
                         } catch(err) { 
                             toggleModal('processingModal'); 
@@ -1439,12 +1417,19 @@ function viewInvoice(id) {
         async function openStripePortal() {
             toggleModal('processingModal');
             try {
-                const response = await fetch(FUNCTION_URL, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${SUPABASE_KEY}` }, body: JSON.stringify({ action: 'create-portal-session', tenantId: USER_ID }) });
-                const data = await response.json(); if(data.url) window.location.href = data.url; else throw new Error("Failed to create portal session");
-            } catch(err) { 
-        toggleModal('processingModal'); 
-        showToast("Error: " + err.message, 'error'); 
-    }
+                const headers = await getTenantAuthHeaders();
+                const response = await fetch(FUNCTION_URL, {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({ action: 'create-portal-session', role: 'tenant' })
+                });
+                const data = await response.json();
+                if (data.url) window.location.href = data.url;
+                else throw new Error(data.error || "Failed to create portal session");
+            } catch (err) {
+                toggleModal('processingModal');
+                showToast("Error: " + err.message, 'error');
+            }
         }
 
 async function verifySession() {
@@ -1454,16 +1439,38 @@ async function verifySession() {
         window.location.href = 'login.html';
         return;
     }
+    USER_ID = session.user.id;
     if (session.user.id !== localStorage.getItem('kozeyy_user_id')) {
         localStorage.setItem('kozeyy_user_id', session.user.id);
     }
+}
+
+async function verifySession() {
+    const { data: { session }, error } = await supabaseClient.auth.getSession();
+    if (error || !session) {
+        localStorage.removeItem('kozeyy_user_id');
+        window.location.href = 'login.html';
+        return;
+    }
+    USER_ID = session.user.id;
+    if (session.user.id !== localStorage.getItem('kozeyy_user_id')) {
+        localStorage.setItem('kozeyy_user_id', session.user.id);
+    }
+}
+
+    async function signOutTenant() {
+    await supabaseClient.auth.signOut();
+    localStorage.removeItem('kozeyy_user_id');
+    localStorage.removeItem('kozeyy_role');
+    window.location.href = 'login.html';
 }
         
         async function uploadInsurance() { 
         const input = document.createElement('input'); 
         input.type = 'file'; 
         input.onchange = async () => { 
-            await supabaseClient.from('tenants').update({ insurance: true }).eq('id', USER_ID); 
+            const { error } = await supabaseClient.from('tenants').update({ insurance_active: true }).eq('id', USER_ID); 
+            if (error) return showToast("Error saving insurance: " + error.message, 'error');
             showToast("Insurance Policy Uploaded!"); 
             render(false); 
         }; 
@@ -1472,7 +1479,8 @@ async function verifySession() {
 
     async function resetInsurance() { 
         openPlatformConfirm("Remove Policy?", "Are you sure you want to remove your insurance policy?", async () => {
-            await supabaseClient.from('tenants').update({ insurance: false }).eq('id', USER_ID); 
+            const { error } = await supabaseClient.from('tenants').update({ insurance_active: false }).eq('id', USER_ID); 
+            if (error) return showToast("Error removing insurance: " + error.message, 'error');
             render(false); 
         });
     }
