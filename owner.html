@@ -4220,7 +4220,7 @@ function renderLeases() {
                 const signedDate = new Date(t.lease_signed_at).toLocaleDateString();
                 statusHtml = `<span class="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-lg"><i class="fas fa-certificate"></i> Digitally Signed (${signedDate})</span>`;
             } else {
-                statusHtml = `<span class="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 bg-slate-100 px-2.5 py-1 rounded-lg" title="Uploaded manually; signatures are inside the PDF only"><i class="fas fa-file-upload text-slate-400"></i> Uploaded PDF (External)</span>`;
+                statusHtml = `<span class="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 bg-slate-100 px-2.5 py-1 rounded-lg" title="Uploaded manually; signatures are inside the PDF only"><i class="fas fa-file-upload text-slate-400"></i> Lease Uploaded </span>`;
             }
 
             actionHtml = `
