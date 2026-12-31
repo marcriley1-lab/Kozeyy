@@ -1284,10 +1284,13 @@
     </button>
 </div>     
             
-            <div id="sd-email-option" class="hidden-section text-center p-4 bg-slate-50 rounded-xl">
+        <div id="sd-email-option" class="hidden-section text-center p-4 bg-slate-50 rounded-xl">
                 <p class="text-sm text-slate-500 mb-2">Decision Saved.</p>
                 <button onclick="closeModal('modal-screening-detail')" class="text-indigo-600 font-bold text-sm hover:underline">Close</button>
             </div>
+        </div>
+    </div>
+</div>
                                
 <div id="modal-payment-view" class="hidden-section fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center backdrop-blur-sm p-4">
     <div class="bg-white p-6 rounded-2xl shadow-2xl w-full max-w-sm relative text-center">
@@ -1444,38 +1447,45 @@ function startSystemTour() {
 }
     
     // --- MASTER CALCULATOR (Fixes Time-of-Day Bugs) ---
-  function calculateOverdueDetails(inv, globalSettings = {}) {
-    if (!inv.date) return { isOverdue: false, daysLate: 0, fee: 0, isCapped: false };
+  async function getAuthHeaders() {
+    const { data: { session } } = await supabaseClient.auth.getSession();
+    if (!session) throw new Error("Session expired. Please log in again.");
+    return {
+        'Content-Type': 'application/json',
+        'apikey': SUPABASE_KEY,
+        'Authorization': `Bearer ${session.access_token}`
+    };
+  }
 
-    // 1. Determine the timezone of the RENTAL PROPERTY (defaults to Eastern if unknown)
-    const propertyState = inv.state || inv.tenant_state || 'GA';
+  function calculateOverdueDetails(inv, globalSettings = {}) {
+    if (!inv.date || inv.fee_applied || inv.status === 'Paid') {
+        return { isOverdue: false, daysLate: 0, fee: 0, isCapped: false };
+    }
+
+    const tenantObj = state.tenants.find(t => String(t.id) === String(inv.tenant_id));
+    const propertyState = inv.property_state || inv.state || inv.tenant_state || tenantObj?.state || 'GA';
     const tz = stateTimezones[propertyState] || 'America/New_York';
 
-    // 2. Get the current exact date & time IN THE PROPERTY'S TIMEZONE
     const nowInPropertyZone = new Date(new Date().toLocaleString("en-US", { timeZone: tz }));
-    nowInPropertyZone.setHours(0, 0, 0, 0); // Normalize to local midnight
+    nowInPropertyZone.setHours(0, 0, 0, 0);
 
-    // 3. Parse the Due Date (inv.date is "YYYY-MM-DD")
     const parts = inv.date.split('-');
     const dueDate = new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, parseInt(parts[2]));
     dueDate.setHours(0, 0, 0, 0);
 
-    // 4. Add the Grace Period (in full days)
-    const grace = inv.grace_period !== undefined 
-        ? parseInt(inv.grace_period) 
+    const grace = inv.grace_period !== undefined
+        ? parseInt(inv.grace_period)
         : parseInt(globalSettings.grace_period || 0);
 
     const deadline = new Date(dueDate);
     deadline.setDate(deadline.getDate() + grace);
 
-    // 5. Compare: Late fee applies ONLY if today in the PROPERTY'S timezone is past deadline
     const isOverdue = nowInPropertyZone > deadline && inv.status !== 'Paid';
     let daysLate = 0;
     let fee = 0;
     let isCapped = false;
 
     if (isOverdue) {
-        // Calculate whole calendar days late in that timezone
         const diffTime = nowInPropertyZone.getTime() - deadline.getTime();
         daysLate = Math.max(1, Math.floor(diffTime / (1000 * 60 * 60 * 24)));
 
@@ -1486,7 +1496,6 @@ function startSystemTour() {
 
             if (fType === 'Daily') {
                 fee = fVal * daysLate;
-                // Cap daily fees at 10% of base invoice
                 const maxCap = invoiceTotal * 0.10;
                 if (fee >= maxCap) {
                     fee = maxCap;
@@ -1500,7 +1509,7 @@ function startSystemTour() {
         }
     }
 
-    return { isOverdue, daysLate, fee, isCapped };
+    return { isOverdue, daysLate, fee: Number(fee.toFixed(2)), isCapped };
 }
     // --- 1. INIT & POLLING ---
 async function initSystem() {
@@ -1536,6 +1545,28 @@ async function initSystem() {
             window.history.replaceState({}, document.title, window.location.pathname);
         }
 
+        if (urlParams.get('stripe') === 'success' || urlParams.get('stripe') === 'refresh') {
+            try {
+                const headers = await getAuthHeaders();
+                const res = await fetch(`${SUPABASE_URL}/functions/v1/quick-action`, {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({ action: 'verify-connect-status' })
+                });
+                const statusData = await res.json();
+                await loadUserProfile();
+                renderSettings();
+                if (statusData.onboarded) {
+                    showToast("Bank account connected and verified!");
+                } else {
+                    showToast("Stripe setup incomplete. Please finish onboarding to accept payments.", "error");
+                }
+            } catch (e) {
+                console.error("Verify connect error:", e);
+            }
+            window.history.replaceState({}, document.title, window.location.pathname);
+        }
+
         setInterval(async () => { await fetchData(); renderAll(); }, 4000);
 
     } catch (err) { 
@@ -1545,15 +1576,14 @@ async function initSystem() {
 }
    // --- UPDATED FETCH DATA (Safety Check Added) ---
    async function fetchData() {
-        // 1. GET OWNER ID
-        const ownerId = localStorage.getItem('kozeyy_user_id');
-
-        if(!ownerId || ownerId.length < 20) {
-            console.warn("Invalid or missing Owner ID. Redirecting to login.");
-            localStorage.removeItem('kozeyy_user_id'); 
+        const { data: { session }, error: sessErr } = await supabaseClient.auth.getSession();
+        if (sessErr || !session) {
+            localStorage.removeItem('kozeyy_user_id');
             window.location.href = 'login.html';
             return;
         }
+        const ownerId = session.user.id;
+        localStorage.setItem('kozeyy_user_id', ownerId);
 
         // 2. EXECUTE REQUESTS
         const [t, l, i, p, e, m, msg, s, a, r] = await Promise.all([
@@ -2150,44 +2180,31 @@ function getInitials(name) {
         else { el.classList.add('hidden-section'); } 
     }
 
-   function calculateGlobalStats() {
+  function calculateGlobalStats() {
     let revenue = 0, overdue = 0, outstanding = 0;
-    
-    // Get current Month and Year in local time
     const now = new Date();
     const currentMonth = now.getMonth();
     const currentYear = now.getFullYear();
 
-    // 1. Calculate Revenue (This Month)
-    state.payments.forEach(p => { 
-        // Use parseDateStr or direct date handling
-        const pDate = new Date(p.date);
-        
-        // If the date string is YYYY-MM-DD, parsing it as a Date object 
-        // can shift it to the previous day due to UTC. 
-        // We use getUTC methods if it's a simple date string to ensure accuracy.
-        const isISO = p.date.includes('T');
-        const pMonth = isISO ? pDate.getMonth() : pDate.getUTCMonth();
-        const pYear = isISO ? pDate.getFullYear() : pDate.getUTCFullYear();
-
-        if(pMonth === currentMonth && pYear === currentYear) {
-            revenue += parseFloat(p.amount || 0); 
+    state.payments.forEach(p => {
+        if (!p.date) return;
+        const pDate = parseDateStr(p.date);
+        if (pDate.getMonth() === currentMonth && pDate.getFullYear() === currentYear) {
+            revenue += parseFloat(p.amount || 0);
         }
     });
 
-    // 2. Calculate Outstanding vs Overdue
-    state.invoices.forEach(inv => { 
-        if(inv.status !== 'Paid') { 
+    state.invoices.forEach(inv => {
+        if (inv.status !== 'Paid') {
             const calc = calculateOverdueDetails(inv, state.settings);
-            let bal = parseFloat(inv.total || 0) - parseFloat(inv.amount_paid || 0);
-            
+            let bal = Math.max(0, parseFloat(inv.total || 0) - parseFloat(inv.amount_paid || 0));
             if (calc.isOverdue) {
                 bal += parseFloat(calc.fee || 0);
                 overdue += bal;
             } else {
                 outstanding += bal;
             }
-        } 
+        }
     });
 
     return { revenue, overdue, outstanding };
@@ -2261,30 +2278,21 @@ function toggleFeeVisibility() {
 }
 
    async function handleStripeConnect() {
-    const ownerId = localStorage.getItem('kozeyy_user_id');
-    const ownerEmail = state.owner_data.email;
-
     showToast("Opening Stripe Secure Setup...");
-
     try {
-const response = await fetch('https://xhufxnqfflnzlqhzhtaz.supabase.co/functions/v1/quick-action', {
-    method: 'POST',
-    headers: { 
-        'Content-Type': 'application/json',
-        'apikey': SUPABASE_KEY, // Add this line
-        'Authorization': `Bearer ${SUPABASE_KEY}` 
-    },
-    body: JSON.stringify({
-        action: 'create-connected-account',
-        ownerId: ownerId,
-        email: ownerEmail
-    })
-});
+        const headers = await getAuthHeaders();
+        const response = await fetch(`${SUPABASE_URL}/functions/v1/quick-action`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+                action: 'create-connected-account',
+                email: state.owner_data?.email
+            })
+        });
 
         const result = await response.json();
-        
         if (result.url) {
-            window.location.href = result.url; 
+            window.location.href = result.url;
         } else {
             throw new Error(result.error || "Unknown error occurred");
         }
@@ -2305,8 +2313,7 @@ const response = await fetch('https://xhufxnqfflnzlqhzhtaz.supabase.co/functions
     // This updates the dynamic container we added to the HTML
     const stripeContainer = document.getElementById('stripe-status-container');
     if (stripeContainer) {
-        if (ownerData.stripe_customer_id) {
-            // STATE: Connected (Show Badge)
+        if (ownerData.stripe_account_id && ownerData.stripe_onboarded) {
             stripeContainer.innerHTML = `
                 <div class="bg-white p-4 rounded-xl border border-emerald-200 flex items-center justify-between shadow-sm">
                     <div class="flex items-center gap-3">
@@ -2315,14 +2322,20 @@ const response = await fetch('https://xhufxnqfflnzlqhzhtaz.supabase.co/functions
                         </div>
                         <div>
                             <p class="text-xs font-bold text-slate-800">Bank Account Connected</p>
-                            <p class="text-[10px] font-mono text-slate-400">${ownerData.stripe_customer_id}</p>
+                            <p class="text-[10px] font-mono text-slate-400">${ownerData.stripe_account_id}</p>
                         </div>
                     </div>
                     <button onclick="handleStripeConnect()" class="text-[10px] font-bold text-indigo-600 hover:underline">Update Bank</button>
                 </div>
             `;
+        } else if (ownerData.stripe_account_id) {
+            stripeContainer.innerHTML = `
+                <button onclick="handleStripeConnect()" class="w-full bg-amber-500 text-white py-4 rounded-xl font-bold hover:bg-amber-600 transition shadow-lg flex items-center justify-center gap-3">
+                    <i class="fas fa-exclamation-triangle"></i>
+                    Finish Bank Setup on Stripe
+                </button>
+            `;
         } else {
-            // STATE: Not Connected (Show Action Button)
             stripeContainer.innerHTML = `
                 <button onclick="handleStripeConnect()" class="w-full bg-indigo-600 text-white py-4 rounded-xl font-bold hover:bg-indigo-700 transition shadow-lg flex items-center justify-center gap-3">
                     <i class="fab fa-stripe text-xl"></i>
@@ -2559,13 +2572,10 @@ async function act_saveTenant(e) {
 
         // If this is a NEW tenant, trigger the Supabase Auth Invite via the Edge Function
         if (!editTenantId) {
+            const headers = await getAuthHeaders();
             const response = await fetch(`${SUPABASE_URL}/functions/v1/quick-action`, {
                 method: 'POST',
-                headers: { 
-                    'Content-Type': 'application/json',
-                    'apikey': SUPABASE_KEY,
-                    'Authorization': `Bearer ${SUPABASE_KEY}` 
-                },
+                headers,
                 body: JSON.stringify({
                     action: 'invite-tenant',
                     email: email
@@ -3695,8 +3705,8 @@ async function act_saveSettings(e) {
                 y: {
                     beginAtZero: true,
                     min: 0,
-                    max: 3000, // Fixed scale for launch baseline
-                    grid: { display: false } // Horizontal lines removed
+                    suggestedMax: 3000,
+                    grid: { display: false }
                 }
             }
         } 
@@ -3804,135 +3814,124 @@ async function act_saveSettings(e) {
             document.getElementById('pay-amount').value = due.toFixed(2);
         }
     }
-async function confirmPay() { 
-        let tid = document.getElementById('pay-tenant-id').value; 
-        const selTenant = document.getElementById('pay-tenant-select');
-        const selectedInvId = document.getElementById('pay-invoice-select').value;
-        const ownerId = localStorage.getItem('kozeyy_user_id'); 
+async function confirmPay() {
+    let tid = document.getElementById('pay-tenant-id').value;
+    const selTenant = document.getElementById('pay-tenant-select');
+    const selectedInvId = document.getElementById('pay-invoice-select').value;
+    const ownerId = localStorage.getItem('kozeyy_user_id');
 
-        if (!tid && selTenant.value) tid = selTenant.value;
-        const amt = parseFloat(document.getElementById('pay-amount').value); 
-        const payDate = document.getElementById('pay-date').value;
+    if (!tid && selTenant.value) tid = selTenant.value;
+    const amt = parseFloat(document.getElementById('pay-amount').value);
+    const payDate = document.getElementById('pay-date').value;
 
-        if (!tid) return showToast("Please select a tenant", 'error');
-        if (!amt || amt <= 0 || isNaN(amt)) return showToast("Please enter a valid payment amount", 'error');
-        if (!payDate) return showToast("Please select a payment date", 'error');
+    if (!tid) return showToast("Please select a tenant", 'error');
+    if (!amt || amt <= 0 || isNaN(amt)) return showToast("Please enter a valid payment amount", 'error');
+    if (!payDate) return showToast("Please select a payment date", 'error');
 
-        const btn = document.getElementById('btn-save-pay');
-        const originalText = btn.innerText;
-        btn.disabled = true;
-        btn.innerText = "Recording...";
-
-        try {
-            // 1. Insert Payment Record
-            const { error: payErr } = await supabaseClient.from('payments').insert([{ 
-                owner_id: ownerId,
-                tenant_id: tid, 
-                amount: amt, 
-                date: payDate 
-            }]);
-
-            if (payErr) throw new Error("Payment record failed: " + payErr.message);
-
-            // 2. Identify Target Invoice(s)
-            let invoicesToReconcile = [];
-            if (selectedInvId && selectedInvId !== 'auto') {
-                // Loose string comparison to match UUIDs reliably
-                const specificInv = state.invoices.find(i => String(i.id).trim() === String(selectedInvId).trim());
-                if (specificInv) {
-                    invoicesToReconcile = [specificInv];
-                }
-            }
-            
-            // Fallback to all unpaid invoices for this tenant, oldest first
-            if (invoicesToReconcile.length === 0) {
-                invoicesToReconcile = state.invoices
-                    .filter(i => String(i.tenant_id).trim() === String(tid).trim() && i.status !== 'Paid')
-                    .sort((a, b) => new Date(a.date) - new Date(b.date));
-            }
-
-            console.log("Invoices to reconcile:", invoicesToReconcile);
-
-            // 3. Apply Payment and Reconcile
-            let remainingAmt = amt;
-            for (const inv of invoicesToReconcile) { 
-                if (remainingAmt <= 0) break; 
-
-                const calc = calculateOverdueDetails(inv, state.settings);
-                const currentFee = (calc.isOverdue && !inv.fee_applied) ? (calc.fee || 0) : 0;
-                
-                const baseTotal = parseFloat(inv.total || 0);
-                const currentInvoiceTotal = baseTotal + currentFee;
-                const currentPaid = parseFloat(inv.amount_paid || 0);
-                const netDue = Math.max(0, currentInvoiceTotal - currentPaid);
-
-                const pay = Math.min(remainingAmt, netDue); 
-                const newPaid = Number((currentPaid + pay).toFixed(2)); 
-                const isFullyPaid = newPaid >= (currentInvoiceTotal - 0.01); // Float rounding guard
-
-                const updatePayload = { 
-                    amount_paid: newPaid, 
-                    status: isFullyPaid ? 'Paid' : 'Unpaid' 
-                };
-
-                // If a late fee was assessed, adjust line items & total
-                if (currentFee > 0) {
-                    const updatedItems = Array.isArray(inv.items) ? [...inv.items] : [];
-                    updatedItems.push({ desc: `Late Fee (${calc.daysLate}d)`, amount: currentFee });
-                    updatePayload.items = updatedItems;
-                    updatePayload.total = Number(currentInvoiceTotal.toFixed(2));
-                }
-
-                if (isFullyPaid) {
-                    updatePayload.paid_date = new Date(payDate).toISOString();
-                }
-
-                console.log(`Updating invoice ${inv.id} with:`, updatePayload);
-
-                const { error: invErr } = await supabaseClient
-                    .from('invoices')
-                    .update(updatePayload)
-                    .eq('id', inv.id);
-
-                if (invErr) {
-                    console.error("Failed to update invoice:", invErr);
-                    throw new Error("Could not update invoice: " + invErr.message);
-                }
-
-                remainingAmt = Number((remainingAmt - pay).toFixed(2)); 
-            }
-
-            // 4. Send Receipt Email (non-blocking)
-            const tenant = state.tenants.find(t => String(t.id).trim() === String(tid).trim());
-            if (tenant && tenant.email) {
-                sendEmail(
-                    tenant.email, 
-                    "Rent Payment Receipt", 
-                    'receipt', 
-                    { 
-                        name: tenant.name, 
-                        amount: amt.toLocaleString(undefined, { minimumFractionDigits: 2 }), 
-                        date: new Date(payDate).toLocaleDateString(),
-                        link: "https://kozeyy.com/tenant.html"
-                    }
-                ).catch(e => console.warn("Receipt email warning:", e));
-            }
-
-            closeModal('modal-pay'); 
-            
-            // 5. Re-fetch clean data and force fresh recalculation
-            await fetchData(); 
-            renderAll(); 
-            showToast("Payment recorded and invoice marked as paid!"); 
-
-        } catch (err) {
-            console.error("Payment error:", err);
-            showToast(err.message || "An error occurred", 'error');
-        } finally {
-            btn.disabled = false;
-            btn.innerText = originalText;
-        }
+    let invoicesToReconcile = [];
+    if (selectedInvId && selectedInvId !== 'auto') {
+        const specificInv = state.invoices.find(i => String(i.id).trim() === String(selectedInvId).trim());
+        if (specificInv) invoicesToReconcile = [specificInv];
     }
+    if (invoicesToReconcile.length === 0) {
+        invoicesToReconcile = state.invoices
+            .filter(i => String(i.tenant_id).trim() === String(tid).trim() && i.status !== 'Paid')
+            .sort((a, b) => new Date(a.date) - new Date(b.date));
+    }
+
+    const totalOpenBalance = invoicesToReconcile.reduce((sum, inv) => {
+        const calc = calculateOverdueDetails(inv, state.settings);
+        const currentFee = (calc.isOverdue && !inv.fee_applied) ? (calc.fee || 0) : 0;
+        return sum + Math.max(0, (parseFloat(inv.total || 0) + currentFee) - parseFloat(inv.amount_paid || 0));
+    }, 0);
+
+    if (totalOpenBalance <= 0) return showToast("No unpaid balance found for this tenant.", 'error');
+    if (amt > totalOpenBalance + 0.01) {
+        return showToast(`Amount exceeds open balance ($${totalOpenBalance.toFixed(2)}). Choose 'Auto' or enter up to $${totalOpenBalance.toFixed(2)}.`, 'error');
+    }
+
+    const btn = document.getElementById('btn-save-pay');
+    const originalText = btn.innerText;
+    btn.disabled = true;
+    btn.innerText = "Recording...";
+
+    let insertedPaymentId = null;
+    try {
+        const { data: insertedPay, error: payErr } = await supabaseClient
+            .from('payments')
+            .insert([{
+                owner_id: ownerId,
+                tenant_id: tid,
+                invoice_id: invoicesToReconcile.length === 1 ? invoicesToReconcile[0].id : null,
+                amount: amt,
+                date: payDate
+            }])
+            .select('id')
+            .single();
+
+        if (payErr) throw new Error("Payment record failed: " + payErr.message);
+        insertedPaymentId = insertedPay.id;
+
+        let remainingAmt = amt;
+        for (const inv of invoicesToReconcile) {
+            if (remainingAmt <= 0) break;
+
+            const calc = calculateOverdueDetails(inv, state.settings);
+            const currentFee = (calc.isOverdue && !inv.fee_applied) ? (calc.fee || 0) : 0;
+            const baseTotal = parseFloat(inv.total || 0);
+            const currentInvoiceTotal = baseTotal + currentFee;
+            const currentPaid = parseFloat(inv.amount_paid || 0);
+            const netDue = Math.max(0, currentInvoiceTotal - currentPaid);
+
+            const pay = Math.min(remainingAmt, netDue);
+            const newPaid = Number((currentPaid + pay).toFixed(2));
+            const isFullyPaid = newPaid >= (currentInvoiceTotal - 0.01);
+
+            const updatePayload = {
+                amount_paid: newPaid,
+                status: isFullyPaid ? 'Paid' : 'Unpaid'
+            };
+
+            if (currentFee > 0) {
+                const updatedItems = Array.isArray(inv.items) ? [...inv.items] : [];
+                updatedItems.push({ desc: `Late Fee (${calc.daysLate}d)`, amount: currentFee });
+                updatePayload.items = updatedItems;
+                updatePayload.total = Number(currentInvoiceTotal.toFixed(2));
+                updatePayload.fee_applied = true;
+            }
+            if (isFullyPaid) updatePayload.paid_date = payDate;
+
+            const { error: invErr } = await supabaseClient.from('invoices').update(updatePayload).eq('id', inv.id);
+            if (invErr) throw new Error("Could not update invoice: " + invErr.message);
+
+            remainingAmt = Number((remainingAmt - pay).toFixed(2));
+        }
+
+        const tenant = state.tenants.find(t => String(t.id).trim() === String(tid).trim());
+        if (tenant && tenant.email) {
+            sendEmail(tenant.email, "Rent Payment Receipt", 'receipt', {
+                name: tenant.name,
+                amount: amt.toLocaleString(undefined, { minimumFractionDigits: 2 }),
+                date: parseDateStr(payDate).toLocaleDateString(),
+                link: "https://kozeyy.com/tenant.html"
+            }).catch(e => console.warn("Receipt email warning:", e));
+        }
+
+        closeModal('modal-pay');
+        await fetchData();
+        renderAll();
+        showToast("Payment recorded successfully!");
+    } catch (err) {
+        if (insertedPaymentId) {
+            await supabaseClient.from('payments').delete().eq('id', insertedPaymentId);
+        }
+        console.error("Payment error:", err);
+        showToast(err.message || "An error occurred", 'error');
+    } finally {
+        btn.disabled = false;
+        btn.innerText = originalText;
+    }
+}
     
     function populateFinFilter() { const sel = document.getElementById('filter-financials'); const currentVal = sel.value; sel.innerHTML = '<option value="all">All Tenants</option>'; state.tenants.filter(t => t.status !== 'Vacant').forEach(t => { sel.innerHTML += `<option value="${t.id}">${t.name}</option>`; }); sel.value = currentVal; }
     
@@ -3948,12 +3947,12 @@ function renderFinancials() {
     let transactions = [];
     state.invoices.forEach(inv => {
         if (filterVal === 'all' || inv.tenant_id == filterVal) {
-            transactions.push({ type: 'invoice', data: inv, sortTime: new Date(inv.created_at).getTime(), displayDate: new Date(inv.date || inv.created_at).toLocaleDateString() });
+            transactions.push({ type: 'invoice', data: inv, sortTime: new Date(inv.created_at).getTime(), displayDate: parseDateStr(inv.date || inv.created_at).toLocaleDateString() });
         }
     });
     state.payments.forEach(pay => {
         if (filterVal === 'all' || pay.tenant_id == filterVal) {
-            transactions.push({ type: 'payment', data: pay, sortTime: new Date(pay.created_at).getTime(), displayDate: new Date(pay.date || pay.created_at).toLocaleDateString() });
+            transactions.push({ type: 'payment', data: pay, sortTime: new Date(pay.created_at).getTime(), displayDate: parseDateStr(pay.date || pay.created_at).toLocaleDateString() });
         }
     });
 
@@ -4129,7 +4128,7 @@ function act_viewInvoice(id) {
         setText('prev-date', invoiceDueDate.toLocaleDateString());
         setText('prev-due-date', `Due: ${finalDueDate.toLocaleDateString()}`);
         
-        const currentBal = inv.total + calc.fee;
+        const currentBal = Math.max(0, (parseFloat(inv.total || 0) + calc.fee) - parseFloat(inv.amount_paid || 0));
         setText('prev-total-due', `$${currentBal.toLocaleString(undefined, {minimumFractionDigits: 2})}`);
         
         // FIX: Now using invoice_num
@@ -4278,101 +4277,72 @@ function renderLeases() {
         const opts = document.getElementById('inv-recurring-opts');
         const dateInput = document.getElementById('inv-date');
         const statusEl = document.getElementById('inv-recur-status');
-        
-        // CASE 1: Turning OFF an existing recurring schedule
-        // We check editingRecurringId OR if the logic knows a schedule exists
-        if (!isRecurring && editingRecurringId) {
-            // 1. Visually revert immediately so it doesn't look "Off" until confirmed
-            checkbox.checked = true;
+        const sendEl = document.getElementById('inv-recur-next-send');
+        const dueEl = document.getElementById('inv-recur-next-due');
 
-            // 2. Trigger Platform Confirm
+        if (!isRecurring && editingRecurringId) {
+            checkbox.checked = true;
             openPlatformConfirm(
-                "Stop Recurring Billing?", 
+                "Stop Recurring Billing?",
                 "This will cancel future automatic invoices for this tenant.",
                 async () => {
                     try {
-                        // 3. Update DB
                         const { error } = await supabaseClient
                             .from('recurring_invoices')
                             .update({ active: false })
                             .eq('id', editingRecurringId);
-                        
-                        if(error) throw error;
-                        
+                        if (error) throw error;
+
                         showToast("Recurring billing stopped.");
-                        
-                        // 4. Update UI State to reflect "Stopped"
-                        editingRecurringId = null; 
-                        checkbox.checked = false; // Now uncheck for real
+                        editingRecurringId = null;
+                        checkbox.checked = false;
                         opts.classList.add('hidden-section');
-                        
-                        // 5. Reset Date Input to Today (Fix for Issue #3)
                         dateInput.disabled = false;
                         dateInput.parentElement.classList.remove('opacity-50');
-                      // FIX: Use Local Time here too
-            const now = new Date();
-            const localDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-            dateInput.value = localDate;  dateInput.value = new Date().toISOString().split('T')[0];
-                        
-                        // 6. Clear "Next Scheduled" text (Fix for Issue #3 & #4)
-                        if(statusEl) {
-                            statusEl.innerText = "";
-                            statusEl.classList.add('hidden-section');
-                        }
-                        document.getElementById('inv-recur-next').innerText = "...";
 
-                        // 7. Refresh Data to persist state
+                        const now = new Date();
+                        dateInput.value = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+
+                        if (statusEl) { statusEl.innerText = ""; statusEl.classList.add('hidden-section'); }
+                        if (sendEl) sendEl.innerText = "...";
+                        if (dueEl) dueEl.innerText = "...";
                         await fetchData();
-                        
-                    } catch(err) {
+                    } catch (err) {
                         console.error(err);
                         showToast("Error: " + err.message, "error");
-                        // Revert checkbox if error
-                        checkbox.checked = true; 
+                        checkbox.checked = true;
                     }
                 }
             );
-            return; 
+            return;
         }
 
-        // CASE 2: Standard Toggle (Creating New or Viewing)
         if (isRecurring) {
             opts.classList.remove('hidden-section');
-            
-            if(editingRecurringId && state.recurring_invoices) {
+            if (editingRecurringId && state.recurring_invoices) {
                 const existing = state.recurring_invoices.find(r => r.id === editingRecurringId);
-                if(existing) {
+                if (existing) {
                     document.getElementById('inv-recur-day').value = existing.day;
                     document.getElementById('inv-recur-end').value = existing.end_date || '';
                 }
-            } else {
-                // Auto-sync recurring day with the day of the selected Due Date
-                if (dateInput.value) {
-                    const parts = dateInput.value.split('-');
-                    if (parts.length === 3) {
-                        document.getElementById('inv-recur-day').value = parseInt(parts[2]);
-                    }
-                } else if(!document.getElementById('inv-recur-day').value) {
-                    document.getElementById('inv-recur-day').value = 1;
-                }
+            } else if (dateInput.value) {
+                const parts = dateInput.value.split('-');
+                if (parts.length === 3) document.getElementById('inv-recur-day').value = parseInt(parts[2]);
+            } else if (!document.getElementById('inv-recur-day').value) {
+                document.getElementById('inv-recur-day').value = 1;
             }
             updateNextDate();
-
-       } else {
-            // Unchecked (Clean slate / New Invoice)
+        } else {
             opts.classList.add('hidden-section');
             dateInput.disabled = false;
             dateInput.parentElement.classList.remove('opacity-50');
-            
-            // --- FIX START: FORCE LOCAL DATE ---
-            // This prevents the date from reverting to "Tomorrow" (UTC)
+
             const now = new Date();
-            const localDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-            dateInput.value = localDate; 
-            // --- FIX END ---
-            
-            if(statusEl) statusEl.classList.add('hidden-section');
-            document.getElementById('inv-recur-next').innerText = "...";
+            dateInput.value = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+
+            if (statusEl) statusEl.classList.add('hidden-section');
+            if (sendEl) sendEl.innerText = "...";
+            if (dueEl) dueEl.innerText = "...";
         }
     }
 // FIX #4: Visual Countersigning Flow
@@ -4504,16 +4474,12 @@ async function launchOwnerBillingPortal() {
     showToast("Opening secure billing engine...");
 
     try {
+        const headers = await getAuthHeaders();
         const response = await fetch(`${SUPABASE_URL}/functions/v1/quick-action`, {
             method: 'POST',
-            headers: { 
-                'Content-Type': 'application/json',
-                'apikey': SUPABASE_KEY,
-                'Authorization': `Bearer ${SUPABASE_KEY}`
-            },
+            headers,
             body: JSON.stringify({
                 action: 'create-portal-session',
-                userId: ownerId,
                 role: 'owner'
             })
         });
@@ -4888,7 +4854,10 @@ function logic_resetInvoice() {
 
    async function logic_confirmInvoice() { 
     if(!draftInvoice) return; 
-    
+    if (!draftInvoice.total || draftInvoice.total <= 0) {
+        return showToast("Invoice total must be greater than $0.00", "error");
+    }
+
     const btn = document.getElementById('btn-confirm-inv');
     const originalText = btn.innerText; 
     btn.disabled = true; 
@@ -4903,44 +4872,56 @@ function logic_resetInvoice() {
         if (tenantUuid === "NaN") {
             throw new Error("Invalid Tenant ID (NaN). Please re-select the tenant.");
         }
+        const tenant = state.tenants.find(t => String(t.id) === tenantUuid);
 
-        // Fetch Stripe ID
         const { data: ownerProfile, error: ownerErr } = await supabaseClient
             .from('owners')
-            .select('stripe_customer_id')
+            .select('stripe_account_id, stripe_onboarded')
             .eq('id', ownerId)
             .single();
 
-        if (ownerErr || !ownerProfile?.stripe_customer_id) {
-            throw new Error("Stripe ID not found. Please go to Settings and click 'Connect Bank' again to sync your profile.");
+        if (ownerErr || !ownerProfile?.stripe_account_id || !ownerProfile?.stripe_onboarded) {
+            throw new Error("Please finish connecting your bank account in Settings before sending invoices.");
         }
-
-        const currentStripeId = ownerProfile.stripe_customer_id;
 
         const file = document.getElementById('inv-doc').files[0]; 
         let docUrl = null; 
         if (file) docUrl = await uploadFile(file, 'invoices'); 
 
-        // 1. ALWAYS Insert the Initial Invoice into 'invoices' table
-        const { error: invErr } = await supabaseClient.from('invoices').insert([{ 
-            owner_id: ownerId, 
-            tenant_id: tenantUuid, 
-            tenant_name: draftInvoice.tenantName, 
-            items: draftInvoice.items, 
-            total: draftInvoice.total, 
-            date: draftInvoice.date, 
-            status: 'Unpaid', 
-            landlord_stripe_id: currentStripeId, 
-            doc_url: docUrl,                         
-            fee_type: settings.late_fee_method || 'Fixed',
-            fee_value: parseFloat(settings.late_fee_amount) || 0,
-            grace_period: parseInt(settings.grace_period) || 0,
-            fee_enabled: settings.late_fee_enabled !== false
-        }]); 
+        if (!editingRecurringId) {
+            const { error: invErr } = await supabaseClient.from('invoices').insert([{ 
+                owner_id: ownerId, 
+                tenant_id: tenantUuid, 
+                tenant_name: draftInvoice.tenantName, 
+                property_state: tenant?.state || 'GA',
+                items: draftInvoice.items, 
+                total: draftInvoice.total, 
+                date: draftInvoice.date, 
+                status: 'Unpaid', 
+                landlord_stripe_id: ownerProfile.stripe_account_id, 
+                doc_url: docUrl,                         
+                fee_type: settings.late_fee_method || 'Fixed',
+                fee_value: parseFloat(settings.late_fee_amount) || 0,
+                grace_period: parseInt(settings.grace_period) || 0,
+                fee_enabled: settings.late_fee_enabled !== false,
+                fee_applied: false
+            }]); 
+            if (invErr) throw invErr;
 
-        if (invErr) throw invErr;
+            if (tenant && tenant.email) {
+                await sendEmail(
+                    tenant.email,
+                    "New Invoice Available",
+                    "alert",
+                    {
+                        title: "New Invoice Received",
+                        message: `A new invoice for $${draftInvoice.total.toLocaleString()} is available in your portal. Due date: ${parseDateStr(draftInvoice.date).toLocaleDateString()}`,
+                        actionLink: "https://kozeyy.com/tenant.html"
+                    }
+                );
+            }
+        }
 
-        // 2. If Recurring is enabled, save or update the recurring schedule
         if (isRecurring) {
             const recurDay = parseInt(document.getElementById('inv-recur-day').value) || 1;
             const recurEnd = document.getElementById('inv-recur-end').value || null;
@@ -4951,42 +4932,21 @@ function logic_resetInvoice() {
                 amount: draftInvoice.total,
                 day: recurDay,
                 end_date: recurEnd,
-                doc_url: docUrl,
+                ...(docUrl ? { doc_url: docUrl } : {}),
                 active: true
             };
 
-            let recurErr;
-            if(editingRecurringId) {
-                const res = await supabaseClient.from('recurring_invoices').update(recurData).eq('id', editingRecurringId);
-                recurErr = res.error;
-            } else {
-                const res = await supabaseClient.from('recurring_invoices').insert([recurData]);
-                recurErr = res.error;
-            }
-            if(recurErr) throw recurErr;
+            const { error: recurErr } = editingRecurringId
+                ? await supabaseClient.from('recurring_invoices').update(recurData).eq('id', editingRecurringId)
+                : await supabaseClient.from('recurring_invoices').insert([recurData]);
+            if (recurErr) throw recurErr;
         }
 
-        // 3. Email Notification to Tenant
-        const tenant = state.tenants.find(t => String(t.id) === tenantUuid);
-        if(tenant && tenant.email) {
-            await sendEmail(
-                tenant.email,
-                "New Invoice Available",
-                "alert",
-                {
-                    title: "New Invoice Received",
-                    message: `A new invoice for $${draftInvoice.total.toLocaleString()} is available in your portal. Due date: ${new Date(draftInvoice.date).toLocaleDateString()}`,
-                    actionLink: "https://kozeyy.com/tenant.html"
-                }
-            );
-        }
-
-        showToast(isRecurring ? "Initial Invoice Sent & Auto-Billing Enabled" : "Invoice Sent Successfully"); 
+        showToast(editingRecurringId ? "Recurring Schedule Updated" : (isRecurring ? "Initial Invoice Sent & Auto-Billing Enabled" : "Invoice Sent Successfully")); 
 
         closeModal('modal-invoice'); 
         await fetchData(); 
         renderAll();
-        
     } catch(err) {
         console.error("Invoice Error:", err);
         showToast("Error: " + err.message, 'error');
@@ -5015,7 +4975,7 @@ function logic_resetInvoice() {
     try {
         const { data, error } = await supabaseClient
             .from('owners')
-            .select('name, is_founder, subscription_tier, tour_completed, stripe_customer_id')
+            .select('name, email, is_founder, subscription_tier, tour_completed, stripe_account_id, stripe_onboarded, stripe_customer_id')
             .eq('id', ownerId)
             .maybeSingle();
 
@@ -5130,16 +5090,12 @@ async function upgradePlan(tier) {
             }
 
             try {
+                const headers = await getAuthHeaders();
                 const response = await fetch(`${SUPABASE_URL}/functions/v1/quick-action`, {
                     method: 'POST',
-                    headers: { 
-                        'Content-Type': 'application/json',
-                        'apikey': SUPABASE_KEY,
-                        'Authorization': `Bearer ${SUPABASE_KEY}`
-                    },
+                    headers,
                     body: JSON.stringify({
                         action: 'upgrade-landlord-plan',
-                        ownerId: ownerId,
                         tier: tier
                     })
                 });
@@ -5245,7 +5201,8 @@ function signOut() {
         openPlatformConfirm(
             "Sign Out?", 
             "Are you sure you want to log out of your account?", 
-            () => {
+            async () => {
+                await supabaseClient.auth.signOut();
                 localStorage.removeItem('kozeyy_user_id');
                 window.location.href = 'login.html';
             }
