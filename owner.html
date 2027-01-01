@@ -3836,17 +3836,18 @@ async function act_saveSettings(e) {
         openInvoices.forEach(inv => {
             const calc = calculateOverdueDetails(inv, state.settings);
             const currentFee = (calc.isOverdue && !inv.fee_applied) ? (calc.fee || 0) : 0;
-            const netBalance = Math.max(0, (parseFloat(inv.total || 0) + currentFee) - parseFloat(inv.amount_paid || 0));
+            const pending = parseFloat(inv.pending_amount || 0);
+            const netBalance = Math.max(0, (parseFloat(inv.total || 0) + currentFee) - parseFloat(inv.amount_paid || 0) - pending);
+            const pendingTag = pending > 0 ? ` ($${pending.toFixed(2)} ACH clearing)` : '';
             
-            selInv.innerHTML += `<option value="${inv.id}">#${inv.invoice_num || inv.id.slice(0, 6)} - $${netBalance.toFixed(2)} due (${inv.date})</option>`;
+            selInv.innerHTML += `<option value="${inv.id}">#${inv.invoice_num || inv.id.slice(0, 6)} - $${netBalance.toFixed(2)} due (${inv.date})${pendingTag}</option>`;
         });
 
-        // Pre-fill amount with oldest unpaid invoice balance if available
         if (openInvoices.length > 0) {
             const firstInv = openInvoices[0];
             const calc = calculateOverdueDetails(firstInv, state.settings);
             const fee = (calc.isOverdue && !firstInv.fee_applied) ? (calc.fee || 0) : 0;
-            const due = Math.max(0, (parseFloat(firstInv.total || 0) + fee) - parseFloat(firstInv.amount_paid || 0));
+            const due = Math.max(0, (parseFloat(firstInv.total || 0) + fee) - parseFloat(firstInv.amount_paid || 0) - parseFloat(firstInv.pending_amount || 0));
             document.getElementById('pay-amount').value = due.toFixed(2);
         }
     }
@@ -3861,7 +3862,7 @@ async function act_saveSettings(e) {
         if (inv) {
             const calc = calculateOverdueDetails(inv, state.settings);
             const fee = (calc.isOverdue && !inv.fee_applied) ? (calc.fee || 0) : 0;
-            const due = Math.max(0, (parseFloat(inv.total || 0) + fee) - parseFloat(inv.amount_paid || 0));
+            const due = Math.max(0, (parseFloat(inv.total || 0) + fee) - parseFloat(inv.amount_paid || 0) - parseFloat(inv.pending_amount || 0));
             document.getElementById('pay-amount').value = due.toFixed(2);
         }
     }
@@ -3893,10 +3894,10 @@ async function confirmPay() {
     const totalOpenBalance = invoicesToReconcile.reduce((sum, inv) => {
         const calc = calculateOverdueDetails(inv, state.settings);
         const currentFee = (calc.isOverdue && !inv.fee_applied) ? (calc.fee || 0) : 0;
-        return sum + Math.max(0, (parseFloat(inv.total || 0) + currentFee) - parseFloat(inv.amount_paid || 0));
+        return sum + Math.max(0, (parseFloat(inv.total || 0) + currentFee) - parseFloat(inv.amount_paid || 0) - parseFloat(inv.pending_amount || 0));
     }, 0);
 
-    if (totalOpenBalance <= 0) return showToast("No unpaid balance found for this tenant.", 'error');
+    if (totalOpenBalance <= 0) return showToast("No available balance due (an online ACH transfer may already be clearing).", 'error');
     if (amt > totalOpenBalance + 0.01) {
         return showToast(`Amount exceeds open balance ($${totalOpenBalance.toFixed(2)}). Choose 'Auto' or enter up to $${totalOpenBalance.toFixed(2)}.`, 'error');
     }
@@ -3932,7 +3933,7 @@ async function confirmPay() {
             const baseTotal = parseFloat(inv.total || 0);
             const currentInvoiceTotal = baseTotal + currentFee;
             const currentPaid = parseFloat(inv.amount_paid || 0);
-            const netDue = Math.max(0, currentInvoiceTotal - currentPaid);
+            const netDue = Math.max(0, currentInvoiceTotal - currentPaid - parseFloat(inv.pending_amount || 0));
 
             const pay = Math.min(remainingAmt, netDue);
             const newPaid = Number((currentPaid + pay).toFixed(2));
