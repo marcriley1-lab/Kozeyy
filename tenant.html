@@ -369,6 +369,16 @@
                 </div>
                 
                 <!-- CREDIT REPORTING HIDDEN PERMANENTLY IN SETTINGS FOR NOW -->
+                <div class="bg-white p-6 rounded-2xl shadow-sm border border-slate-200 mb-6">
+                    <h3 class="font-bold text-slate-800 mb-1">Security</h3>
+                    <p class="text-xs text-slate-500 mb-4">Update your resident portal password</p>
+                    <form onsubmit="handleTenantPasswordChange(event)" class="flex flex-col sm:flex-row gap-3">
+                        <input type="password" id="tenant-new-pass" minlength="6" required class="flex-1 border border-slate-200 p-3 rounded-xl bg-slate-50 text-sm outline-none focus:ring-2 focus:ring-indigo-500" placeholder="New password (min 6 chars)">
+                        <button type="submit" class="bg-indigo-600 text-white px-5 py-3 rounded-xl font-bold text-sm hover:bg-indigo-700 transition">Update Password</button>
+                    </form>
+                </div>
+
+                <!-- CREDIT REPORTING HIDDEN PERMANENTLY IN SETTINGS FOR NOW -->
                 <div class="hidden-section bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
                     <h3 class="font-bold text-slate-800 mb-2">Credit Reporting</h3>
                     <p class="text-sm text-slate-500 mb-4">Report your rent payments to credit bureaus to build your history.</p>
@@ -378,6 +388,7 @@
                     </div>
                 </div>
                 <div class="mt-8 text-center"><a href="#" onclick="event.preventDefault(); signOutTenant();" class="text-red-500 text-sm font-medium hover:underline">Sign Out</a><p class="text-xs text-slate-300 mt-4">Founder Edition 1.0.0</p></div>
+            </div>
             </div>
         </div>
     </main>
@@ -492,9 +503,9 @@
         </div>
     </div>
 
-    <div id="processingModal" class="hidden-section fixed inset-0 bg-slate-900/80 z-[60] flex flex-col items-center justify-center backdrop-blur-sm text-white">
+   <div id="processingModal" class="hidden-section fixed inset-0 bg-slate-900/80 z-[60] flex flex-col items-center justify-center backdrop-blur-sm text-white">
         <div class="loader mb-4 border-t-white"></div>
-        <h2 class="text-xl font-bold mb-2">Connecting to Stripe</h2>
+        <h2 class="text-xl font-bold mb-2">Processing...</h2>
         <p class="text-sm opacity-80">Do not close this window...</p>
     </div>
 
@@ -1495,7 +1506,7 @@ async function verifySession() {
     window.location.href = 'login.html';
 }
         
-        async function uploadInsurance() {
+       async function uploadInsurance() {
         const input = document.createElement('input');
         input.type = 'file';
         input.accept = '.pdf, .jpg, .jpeg, .png, .webp';
@@ -1509,7 +1520,7 @@ async function verifySession() {
             }
 
             await verifySession();
-            showToast("Uploading insurance policy...");
+            toggleModal('processingModal');
 
             const fileExt = (file.name.split('.').pop() || 'pdf').toLowerCase();
             const safeName = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${fileExt}`;
@@ -1544,7 +1555,6 @@ async function verifySession() {
                     throw dbErr;
                 }
 
-                // Non-blocking notification to owner
                 if (globalData.user?.owner_id) {
                     sendEmail(globalData.user.owner_id, "Tenant Uploaded Insurance", "alert", {
                         title: "Renters Insurance Uploaded",
@@ -1559,6 +1569,8 @@ async function verifySession() {
             } catch (err) {
                 console.error("Insurance upload error:", err);
                 showToast("Upload failed: " + err.message, "error");
+            } finally {
+                toggleModal('processingModal');
             }
         };
 
@@ -1598,22 +1610,49 @@ async function verifySession() {
     }
         function toggleModal(id) { const el = document.getElementById(id); if(el) el.classList.toggle('hidden-section'); }
 
+      async function handleTenantPasswordChange(e) {
+            e.preventDefault();
+            const pass = document.getElementById('tenant-new-pass').value;
+            if (!pass || pass.length < 6) {
+                return showToast("Password must be at least 6 characters.", "error");
+            }
+
+            toggleModal('processingModal');
+            try {
+                const { error } = await supabaseClient.auth.updateUser({ password: pass });
+                if (error) throw error;
+                document.getElementById('tenant-new-pass').value = '';
+                showToast("Password updated successfully!");
+            } catch (err) {
+                showToast("Error: " + err.message, "error");
+            } finally {
+                toggleModal('processingModal');
+            }
+        }
+
        async function handleSettingsUpdate(e) {
             e.preventDefault();
-            const email = document.getElementById('edit-email').value;
-            const phone = document.getElementById('edit-phone').value;
+            const email = document.getElementById('edit-email').value.trim();
+            const phone = document.getElementById('edit-phone').value.trim();
+            const emailChanged = email && email.toLowerCase() !== (globalData.user?.email || '').toLowerCase();
+
             toggleModal('processingModal');
-            
-            const { error } = await supabaseClient.from('tenants').update({ email, phone }).eq('id', USER_ID);
-            
-            toggleModal('processingModal');
-            
-            if(error) {
-                showToast("Error updating profile: " + error.message, 'error');
-            } else { 
-                toggleModal('settingsModal'); 
-                showToast("Profile updated successfully");
-                render(false); 
+            try {
+                if (emailChanged) {
+                    const { error: authErr } = await supabaseClient.auth.updateUser({ email });
+                    if (authErr) throw authErr;
+                }
+
+                const { error } = await supabaseClient.from('tenants').update({ email, phone }).eq('id', USER_ID);
+                if (error) throw error;
+
+                toggleModal('settingsModal');
+                showToast(emailChanged ? "Profile saved! Check your new email to confirm the login change." : "Profile updated successfully");
+                render(false);
+            } catch (err) {
+                showToast("Error updating profile: " + err.message, 'error');
+            } finally {
+                toggleModal('processingModal');
             }
         }
         
@@ -1636,8 +1675,10 @@ async function verifySession() {
         // --- UI HELPERS ---
     let platformConfirmCallback = null;
 
-    function showToast(message, type = 'success') {
+ function showToast(message, type = 'success') {
         const container = document.getElementById('toast-container');
+        if (!container) return;
+        container.innerHTML = '';
         const toast = document.createElement('div');
         toast.className = `toast ${type}`;
         const icon = type === 'success' ? '<i class="fas fa-check-circle text-emerald-500 text-xl"></i>' : '<i class="fas fa-exclamation-circle text-rose-500 text-xl"></i>';
