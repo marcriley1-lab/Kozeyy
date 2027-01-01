@@ -573,7 +573,17 @@
                             </div>
                         </div>
 
-                        <form onsubmit="act_updateAccount(event)" class="space-y-4">
+                  <form onsubmit="act_updateAccount(event)" class="space-y-4">
+                            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                <div>
+                                    <label class="block text-xs font-bold text-slate-500 mb-1">Full Name</label>
+                                    <input type="text" id="acc-name" class="w-full border border-slate-200 p-3 rounded-xl bg-slate-50/50 text-sm focus:ring-2 focus:ring-indigo-500 outline-none transition" placeholder="Your full name">
+                                </div>
+                                <div>
+                                    <label class="block text-xs font-bold text-slate-500 mb-1">Phone Number</label>
+                                    <input type="tel" id="acc-phone" class="w-full border border-slate-200 p-3 rounded-xl bg-slate-50/50 text-sm focus:ring-2 focus:ring-indigo-500 outline-none transition" placeholder="Your phone number">
+                                </div>
+                            </div>
                             <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                                 <div>
                                     <label class="block text-xs font-bold text-slate-500 mb-1">Update Email</label>
@@ -581,7 +591,7 @@
                                 </div>
                                 <div>
                                     <label class="block text-xs font-bold text-slate-500 mb-1">Change Password</label>
-                                    <input type="password" id="acc-pass" class="w-full border border-slate-200 p-3 rounded-xl bg-slate-50/50 text-sm focus:ring-2 focus:ring-indigo-500 outline-none transition" placeholder="New password">
+                                    <input type="password" id="acc-pass" minlength="6" class="w-full border border-slate-200 p-3 rounded-xl bg-slate-50/50 text-sm focus:ring-2 focus:ring-indigo-500 outline-none transition" placeholder="New password">
                                 </div>
                             </div>
                             <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-2">
@@ -661,7 +671,7 @@
                                             <option value="Percentage">Percent (%)</option>
                                             <option value="Daily">Daily ($)</option>
                                         </select>
-                                        <input type="number" id="fee-amount" class="w-1/2 border border-slate-200 p-3 rounded-xl bg-slate-50 text-sm text-center font-bold outline-none focus:ring-2 focus:ring-indigo-500" placeholder="0">
+                                        <input type="number" step="0.01" min="0" id="fee-amount" class="w-1/2 border border-slate-200 p-3 rounded-xl bg-slate-50 text-sm text-center font-bold outline-none focus:ring-2 focus:ring-indigo-500" placeholder="0">
                                     </div>
                                 </div>
                                 <div>
@@ -1976,6 +1986,8 @@ if (activeTab === 'leases') renderLeases();
     // --- UTILS ---
     function showToast(message, type = 'success') {
         const container = document.getElementById('toast-container');
+        if (!container) return;
+        container.innerHTML = '';
         const toast = document.createElement('div');
         toast.className = `toast ${type}`;
         const icon = type === 'success' ? '<i class="fas fa-check-circle text-emerald-500 text-xl"></i>' : '<i class="fas fa-exclamation-circle text-rose-500 text-xl"></i>';
@@ -2311,8 +2323,9 @@ function toggleFeeVisibility() {
     }
 }
 
-   async function handleStripeConnect() {
-    showToast("Opening Stripe Secure Setup...");
+  async function handleStripeConnect() {
+    const procModal = document.getElementById('processingModal');
+    if (procModal) procModal.classList.remove('hidden');
     try {
         const headers = await getAuthHeaders();
         const response = await fetch(`${SUPABASE_URL}/functions/v1/quick-action`, {
@@ -2331,6 +2344,7 @@ function toggleFeeVisibility() {
             throw new Error(result.error || "Unknown error occurred");
         }
     } catch (err) {
+        if (procModal) procModal.classList.add('hidden');
         console.error("Stripe Onboarding Error:", err);
         showToast("Setup failed: " + err.message, "error");
     }
@@ -2958,17 +2972,16 @@ async function act_saveListing(e) {
     }
 }
     
-   async function act_manualLeaseUpload(input, tenantId) {
+ async function act_manualLeaseUpload(input, tenantId) {
     if (!input.files || !input.files[0]) return;
     const file = input.files[0];
 
-    showToast("Uploading document...");
+    const procModal = document.getElementById('processingModal');
+    if (procModal) procModal.classList.remove('hidden');
 
     try {
         const publicUrl = await uploadFile(file, 'leases');
-        if (!publicUrl) {
-            throw new Error("Could not generate file URL.");
-        }
+        if (!publicUrl) return;
 
         // Do not fabricate tenant/landlord signature dates for manually uploaded PDFs
         const { error } = await supabaseClient
@@ -2997,6 +3010,7 @@ async function act_saveListing(e) {
         renderAll();
         renderLeases();
     } finally {
+        if (procModal) procModal.classList.add('hidden');
         input.value = "";
     }
 }
@@ -4512,42 +4526,59 @@ const pdfUrl = app.lease_url ? `https://docs.google.com/viewer?url=${encodeURICo
 
    async function act_updateAccount(e) {
     e.preventDefault();
-    const email = document.getElementById('acc-email').value;
+    const ownerId = localStorage.getItem('kozeyy_user_id');
+    const name = document.getElementById('acc-name')?.value.trim();
+    const phone = document.getElementById('acc-phone')?.value.trim();
+    const email = document.getElementById('acc-email').value.trim();
     const password = document.getElementById('acc-pass').value;
     
-    const updates = {};
-    if (email) updates.email = email;
-    if (password) updates.password = password;
+    const authUpdates = {};
+    if (email) authUpdates.email = email;
+    if (password) authUpdates.password = password;
 
-    if (Object.keys(updates).length === 0) {
-        showToast("Please enter a new email or password to update.", "error");
+    const profileUpdates = {};
+    if (name && name !== state.owner_data?.name) profileUpdates.name = name;
+    if (phone !== undefined && phone !== (state.owner_data?.phone || '')) profileUpdates.phone = phone;
+
+    if (Object.keys(authUpdates).length === 0 && Object.keys(profileUpdates).length === 0) {
+        showToast("Please make a change before updating.", "error");
         return;
     }
 
-    const { data, error } = await supabaseClient.auth.updateUser(updates);
-
-    if (error) {
-        showToast(error.message, 'error');
-    } else {
-        // Provide specific feedback based on what was updated
-        if (email && password) {
-            showToast("Password updated! Now check your new email to confirm the address change.");
-        } else if (email) {
-            showToast("Check your new email to confirm the address change.");
-        } else if (password) {
-            showToast("Password updated successfully!");
+    if (Object.keys(profileUpdates).length > 0) {
+        const { error: profErr } = await supabaseClient.from('owners').update(profileUpdates).eq('id', ownerId);
+        if (profErr) {
+            showToast(profErr.message, 'error');
+            return;
         }
-
-        // Clear the fields
-        document.getElementById('acc-pass').value = ''; 
-        document.getElementById('acc-email').value = '';
+        await loadUserProfile();
     }
+
+    if (Object.keys(authUpdates).length > 0) {
+        const { error } = await supabaseClient.auth.updateUser(authUpdates);
+        if (error) {
+            showToast(error.message, 'error');
+            return;
+        }
+    }
+
+    if (email && password) {
+        showToast("Updated! Check your new email to confirm the address change.");
+    } else if (email) {
+        showToast("Check your new email to confirm the address change.");
+    } else {
+        showToast("Account updated successfully!");
+    }
+
+    document.getElementById('acc-pass').value = ''; 
+    document.getElementById('acc-email').value = '';
 }
 async function launchOwnerBillingPortal() {
     const ownerId = localStorage.getItem('kozeyy_user_id');
     if (!ownerId) return showToast("Session expired, please log back in.", "error");
 
-    showToast("Opening secure billing engine...");
+    const procModal = document.getElementById('processingModal');
+    if (procModal) procModal.classList.remove('hidden');
 
     try {
         const headers = await getAuthHeaders();
@@ -4563,12 +4594,12 @@ async function launchOwnerBillingPortal() {
         const result = await response.json();
         
         if (result.url) {
-            // Redirect smoothly into Stripe's hosted self-service screen
             window.location.href = result.url; 
         } else {
             throw new Error(result.error || "Could not retrieve portal access link.");
         }
     } catch (err) {
+        if (procModal) procModal.classList.add('hidden');
         console.error("Billing Portal Redirect Error:", err);
         showToast(err.message, "error");
     }
@@ -5051,19 +5082,23 @@ function logic_resetInvoice() {
     try {
         const { data, error } = await supabaseClient
             .from('owners')
-            .select('name, email, is_founder, subscription_tier, tour_completed, stripe_account_id, stripe_onboarded, stripe_customer_id')
+            .select('name, email, phone, is_founder, subscription_tier, tour_completed, stripe_account_id, stripe_onboarded, stripe_customer_id')
             .eq('id', ownerId)
             .maybeSingle();
 
         if (data) {
             state.owner_data = data;
             
-            // 1. Update Name and Initials in Header
+            // 1. Update Name and Initials in Header & Settings form
             setText('owner-name-display', data.name);
             const initialsEl = document.getElementById('owner-initials-display');
             if (initialsEl) {
                 initialsEl.innerText = getInitials(data.name);
             }
+            const accName = document.getElementById('acc-name');
+            const accPhone = document.getElementById('acc-phone');
+            if (accName && !accName.value) accName.value = data.name || '';
+            if (accPhone && !accPhone.value) accPhone.value = data.phone || '';
             
             // 2. Toggle UI based on Founder status
             if (data.is_founder) {
@@ -5156,8 +5191,6 @@ async function upgradePlan(tier) {
         "Confirm Selection", 
         `Ready to upgrade to the ${tier === 'pro' ? 'Growth ($9.99/mo)' : 'Unlimited ($39.99/mo)'} plan? You will be redirected to secure checkout.`,
         async () => {
-            showToast("Connecting to secure checkout...");
-            
             const btn = document.getElementById(`btn-tier-${tier}`);
             const originalText = btn ? btn.innerText : "Upgrade";
             if (btn) {
